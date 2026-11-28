@@ -1,6 +1,6 @@
 # Algorithm v2 prototype
 
-Status: iteration 1, review only.  
+Status: iteration 2, review only.  
 Branch: `design/algo-v2`.  
 Not wired into `scripts/run_variants.py`.
 
@@ -170,9 +170,11 @@ similarity = 0.6 * jaccard + 0.3 * order + 0.1 * length
 ```text
 prototype/algo_v2/
 ├── __init__.py
-├── generator.py       # 独立原型，可运行、可测试
-├── test_generator.py  # 12 项离线测试
-└── README.md          # 本文档
+├── generator.py          # 独立原型，可运行、可测试
+├── test_generator.py     # 13 项离线测试
+├── offline_validation.py # 与现有 generate_tcl 对接的离线验证
+├── VALIDATION.md         # iteration 2 的 8 案例验证结果
+└── README.md             # 本文档
 ```
 
 主要类：
@@ -217,3 +219,8 @@ python3 prototype/algo_v2/test_generator.py -v
 - 每次迭代在 `README.md` 顶部更新 `iteration N`，并单独提交。
 - 后续可以按 `design/algo-v2.1`、`design/algo-v2.2` 建分支，或在同一分支上打 tag。
 - 原型通过测试后再接入 `scripts/run_variants.py`；接入前不修改现有实验代码。
+
+## 12. 迭代记录
+
+- **Iteration 1 (2026-11-28)**：独立生成器、覆盖、专业性、相似度、长度分布；12 项测试。
+- **Iteration 2 (2026-11-29)**：增加 `Plan.to_stages()`，与现有 `generate_tcl()` 对接；在 8 个 ladder 案例上生成 1024 条计划，0 个 Tcl 错误，覆盖全部合法动作和锚点参数，7 条计划完成覆盖。详见 [VALIDATION.md](VALIDATION.md)。

@@ -72,6 +72,33 @@ class Coverage(unittest.TestCase):
         self.assertTrue(stopped.should_stop())
 
 
+class Rendering(unittest.TestCase):
+    def test_to_stages_preserves_order_and_legal_bases(self):
+        allowed = {
+            'logic', 'power_pre', 'place', 'logic_placed', 'power_post',
+            'place_post', 'physical_pre', 'route', 'logic_routed',
+            'physical_post', 'reroute', 'repair', 'reroute_cleanup',
+        }
+        gen = g.Generator(g.Features(has_carry=True, has_srl=True), seed=1)
+        for _ in range(12):
+            plan = gen.next_plan()
+            stages = plan.to_stages()
+            self.assertEqual([command for commands in stages.values() for command in commands],
+                             plan.commands())
+            keys = list(stages)
+            self.assertEqual(keys.count('place'), 1)
+            self.assertEqual(keys.count('route'), 1)
+            self.assertLess(keys.index('place'), keys.index('route'))
+            for key, commands in stages.items():
+                self.assertTrue(commands)
+                base = key.split('-', 1)[0]
+                self.assertIn(base, allowed)
+                if base == 'repair':
+                    self.assertNotIn('-tns_cleanup', commands[0])
+                if base == 'reroute_cleanup':
+                    self.assertIn('-tns_cleanup', commands[0])
+
+
 class Similarity(unittest.TestCase):
     def test_identical_plan_is_maximally_similar(self):
         gen = g.Generator(g.Features(has_carry=True), seed=1)

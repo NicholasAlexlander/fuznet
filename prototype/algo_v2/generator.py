@@ -114,6 +114,51 @@ class Plan:
         items.extend(action.key for action in self.post)
         return items
 
+    def to_stages(self) -> dict[str, list[str]]:
+        """Render this plan in the stage-dictionary shape used by run_variants."""
+        stages: dict[str, list[str]] = {}
+        counts: Counter[str] = Counter()
+
+        def add(stage: str, commands: Iterable[str]) -> None:
+            counts[stage] += 1
+            key = stage if counts[stage] == 1 else f'{stage}-{counts[stage]}'
+            stages[key] = list(commands)
+
+        for action in self.pre:
+            if action.key.startswith('pre:opt_design '):
+                add('logic', action.commands)
+            elif action.key.startswith('pre:power:'):
+                add('power_pre', action.commands)
+            else:
+                raise ValueError(f'unknown pre-place action: {action.key}')
+        add('place', self.place.commands)
+        for action in self.mid:
+            if action.key.startswith('mid:opt_design '):
+                add('logic_placed', action.commands)
+            elif action.key.startswith('mid:power:'):
+                add('power_post', action.commands)
+            elif action.key == 'mid:place_design -post_place_opt':
+                add('place_post', action.commands)
+            elif action.key.startswith('mid:phys_opt_design '):
+                add('physical_pre', action.commands)
+            else:
+                raise ValueError(f'unknown post-place action: {action.key}')
+        add('route', self.route.commands)
+        for action in self.post:
+            if action.key.startswith('post:opt_design '):
+                add('logic_routed', action.commands)
+            elif action.key.startswith('post:phys_opt_design '):
+                add('physical_post', action.commands)
+            elif action.key.startswith('post:route_design '):
+                add('reroute', action.commands)
+            elif action.key.startswith('automatic:repair:'):
+                add('repair', action.commands)
+            elif action.key.startswith('automatic:cleanup:'):
+                add('reroute_cleanup', action.commands)
+            else:
+                raise ValueError(f'unknown post-route action: {action.key}')
+        return stages
+
 
 def _logic_action(phase: str, option: str) -> Action:
     return Action(f'{phase}:opt_design {option}', (f'opt_design {option}',), phase)
