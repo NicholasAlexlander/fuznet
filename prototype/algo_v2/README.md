@@ -1,0 +1,219 @@
+# Algorithm v2 prototype
+
+Status: iteration 1, review only.  
+Branch: `design/algo-v2`.  
+Not wired into `scripts/run_variants.py`.
+
+## 1. 目标与边界
+
+这一版只改**序列生成**，不改验证流程、工具链和网表生成：
+
+- 骨架结构保持不变：一条 `place_design`、一条主 `route_design`，place 在前 route 在后。
+- 参数池沿用当前 `run_variants.py` 的小参数池。
+- 改动集中在四层：
+  1. 三阶段动作数：上限翻倍，扁正态分布。
+  2. 覆盖率：所有合法阶段动作 + 布局/布线锚点参数至少出现一次。
+  3. 专业性：特征相关参数在覆盖阶段优先，之后 3× 权重。
+  4. 相似度：与历史序列匹配度过高的候选重抽；重试用尽后接受最低相似度。
+
+`fixed` 算法不改，继续作为随机基线。
+
+## 2. 已确认的设计选择
+
+| 项 | 选择 |
+|---|---|
+| 相似度阈值 | **0.90**（只拒绝非常像的序列） |
+| 相似度重试 | 20 次；用尽后接受最低相似度 |
+| 专业性语义 | 覆盖阶段至少一次；之后 3× 权重 |
+| 覆盖率停止 | 默认关闭；只结束覆盖阶段 |
+| 覆盖范围 | **所有合法动作**；布局/布线锚点参数也纳入 |
+| 长度 sigma | **0.75L** |
+| 交付形式 | 独立原型 + 设计文档；不改现有代码 |
+| `fixed` | 不改 |
+
+## 3. 三阶段长度分布
+
+原上限：
+
+| 阶段 | L | 新上限 2L |
+|---|---:|---:|
+| 布局前 | 7 | 14 |
+| 布局后布线前 | 8 | 16 |
+| 布线后 | 4 | 8 |
+
+`[0, 2L]` 上的截断离散正态：
+
+```text
+mean  = L / 2
+sigma = 0.75 * L
+P(k) ∝ exp(-0.5 * ((k - mean) / sigma)^2),  k = 0..2L
+```
+
+`sigma = 0.75L` 时中心概率约为均匀分布的 1.5 倍，均值约为：
+
+- L=7：5.26
+- L=8：6.03
+- L=4：2.94
+
+覆盖阶段为了补未覆盖项，动作数可能临时大于采样长度；随机阶段严格使用该分布。
+
+## 4. 覆盖
+
+### 4.1 覆盖宇宙
+
+每个网表单独维护覆盖表，包含：
+
+- 布局前阶段：28 个动作（22 个 `opt_design` 显式参数 + 6 种功耗范围）
+- 中段：23 个动作（3 个后置逻辑 + 6 种功耗 + 1 个 `place_post` + 13 个布局后物理优化）
+- 布线后：17 个动作（3 个后置逻辑 + 10 个布线后物理优化 + 4 个布线动作）
+- 布局锚点：9 个参数项
+  - `-no_psip`、`-no_bufg_opt`、`-no_timing_driven`
+  - `-clock_vtree_type` 的 3 个取值
+  - `-net_delay_weight` 的 3 个取值
+- 布线锚点：3 个参数项
+  - `-no_timing_driven`、`-tns_cleanup`、`-no_psir`
+
+布局/布线锚点按**参数项**覆盖，不要求覆盖所有组合。自动插入的 `repair` / `reroute_cleanup` 属于结构辅助动作，不计入覆盖表。
+
+### 4.2 覆盖阶段
+
+- 每个阶段优先取未覆盖动作，专业性必选项排在最前。
+- 每个阶段最多取 `2L` 个未覆盖动作；不足时用加权随机动作填充到采样长度。
+- 布局锚点优先覆盖未覆盖的 `no_*` 组合，然后分别覆盖 clock/net 的各个取值。
+- 布线锚点优先覆盖未覆盖的 timing 和 `-no_psir`。
+- 当所有项计数 ≥1，标记 `coverage_complete`。
+
+当前池子下，覆盖大约需要 7 条计划：
+
+1. 覆盖全部 `no_*`、`-no_timing_driven`、`-no_psir` 以及大部分阶段动作；
+2. 覆盖 3 个 `-clock_vtree_type` 取值；
+3. 覆盖 3 个 `-net_delay_weight` 取值。
+
+### 4.3 覆盖停止
+
+- 默认 `coverage_stop=False`：覆盖完成只结束覆盖阶段，之后继续随机生成，直到条数/时间预算。
+- `coverage_stop=True`：覆盖完成后整个网表停止，仅作为可选实验模式。
+
+## 5. 专业性
+
+静态特征来自 `case.json` 的 `features` 和 `primitive_counts`：
+
+```text
+has_carry, has_muxf, has_srl, has_dsp, has_bram,
+lut_count, reg_count, max_fanout
+```
+
+`max_fanout` 当前 case.json 没有，留作后续从 DCP/网表计算；默认 0，相关规则不生效。
+
+### 5.1 必选项（覆盖阶段至少一次，之后 3×）
+
+| 特征 | 必选参数 | 阶段 |
+|---|---|---|
+| CARRY4 > 0 | `opt_design -carry_remap` | 布局前 |
+| MUXF5/6/7/8 > 0 | `opt_design -muxf_remap` | 布局前 |
+| SRL* > 0 | `opt_design -shift_register_opt`、一种 `-srl_remap_modes` | 布局前 |
+| DSP48E1 > 0 | `opt_design -dsp_register_opt` | 布局前 |
+| RAMB* > 0 | `opt_design -bram_power_opt`、`phys_opt_design -bram_register_opt`、`-bram_enable_opt` | 布局前 / 中段 |
+
+### 5.2 加权项（2× 或 3×）
+
+| 特征 | 加权参数 |
+|---|---|
+| SRL | `phys_opt_design -shift_register_opt` 2× |
+| DSP | `phys_opt_design -dsp_register_opt` 2× |
+| LUT ≥ 8 | `-remap`、`-aggressive_remap`、`-resynth_remap`、`-resynth_area` 2× |
+| 寄存器 ≥ 8 | `-control_set_merge`、`-merge_equivalent_drivers` 2×；`phys_opt_design -retime` 2× |
+| 高扇出 | `-hier_fanout_limit 512` 3×；`phys_opt_design -fanout_opt` 3× |
+
+## 6. 相似度控制
+
+候选计划与**当前网表的历史计划**比较，取最大相似度。
+
+```text
+items = 按实际顺序排列的动作 key（功耗动作算一个 key，不展开三条 Tcl）
+
+jaccard = 多重集 Jaccard(items_a, items_b)
+order   = LCS(items_a, items_b) / max(len(a), len(b))
+length  = 1 - |len(a) - len(b)| / max(len(a), len(b))
+
+similarity = 0.6 * jaccard + 0.3 * order + 0.1 * length
+```
+
+- `similarity >= 0.90`：拒绝并重抽。
+- 最多重抽 20 次；全部超过阈值时接受最低相似度，并记录 `accepted_least_similar`。
+- 覆盖计划不做相似度过滤，因为它们本来就按覆盖块构造；随机阶段才过滤。
+- 精确重复也会被 0.90 阈值挡住（相似度 1.0）。
+
+## 7. 生成流程
+
+```text
+每个网表：
+  1. features_from_case(case.json)
+  2. 初始化 CoverageTracker + FeaturePolicy
+  3. while 覆盖未完成:
+        生成覆盖计划
+        优先未覆盖动作 / 必选参数
+        记录覆盖
+  4. while 未到条数/时间预算:
+        采样扁正态长度
+        加权采样三阶段动作
+        采样布局/布线锚点
+        插入 repair / reroute_cleanup
+        相似度过滤
+  5. 输出统计
+```
+
+`coverage_stop=True` 时在第 3 步完成后停止。
+
+## 8. 代码结构
+
+```text
+prototype/algo_v2/
+├── __init__.py
+├── generator.py       # 独立原型，可运行、可测试
+├── test_generator.py  # 12 项离线测试
+└── README.md          # 本文档
+```
+
+主要类：
+
+- `Action`：一个参数动作，包含 key、Tcl 命令、阶段。
+- `Plan`：pre / place / mid / route / post 五段；post 含自动 repair/cleanup。
+- `CoverageTracker`：覆盖宇宙、计数、剩余项。
+- `FeaturePolicy`：必选项和加权项。
+- `Generator`：覆盖阶段、随机阶段、相似度过滤、统计。
+
+运行：
+
+```bash
+python3 prototype/algo_v2/generator.py --plans 12
+python3 prototype/algo_v2/generator.py --case labs/.../case.json --plans 12
+python3 prototype/algo_v2/test_generator.py -v
+```
+
+## 9. 与现有流水线的集成计划（下一版再做）
+
+1. 在 `run_case` 中读取 `case.json` 的 `features` 和 `primitive_counts`。
+2. 新增 `--sequence-mode skeleton-random-v2`，生成 `Plan`，转换成现有 `stages` 字典。
+3. 保留现有 `generate_tcl`、阶段快照、状态检查、`repair`/`reroute_cleanup` 规则。
+4. 在 `result.json` 增加：
+   - `coverage_plans`、`coverage_remaining`、`coverage_complete`
+   - `similarity_rejections`、`accepted_least_similar`、`last_similarity`
+   - 实际阶段动作数和长度分布采样值
+5. 保持 `fixed` 与旧 `skeleton-random` 不变，作为对照。
+
+## 10. 限制与风险
+
+- 锚点覆盖按参数项，不覆盖所有合法组合；例如 `-clock_vtree_type` 与 `-no_psip` 的组合不在覆盖表里。
+- 覆盖宇宙包含 BRAM/DSP 等在当前网表上可能是空操作的参数；用户选择覆盖所有合法动作，因此这是有意保留的。
+- 相似度是启发式；0.90 很宽松，主要挡近似完全重复。
+- 专业性规则是静态启发式，尚未使用时序、负 slack、拥塞等动态特征。
+- 覆盖计划和随机阶段都会改变原有纯随机分布；建议在正式实验中保留“无覆盖/无专业性”的对照臂。
+- `fixed` 不改，因此 A/B 比较时应明确收益来自长度、覆盖、专业性还是算法结构。
+
+## 11. 迭代约定
+
+- 分支：`design/algo-v2`
+- 每次迭代在 `README.md` 顶部更新 `iteration N`，并单独提交。
+- 后续可以按 `design/algo-v2.1`、`design/algo-v2.2` 建分支，或在同一分支上打 tag。
+- 原型通过测试后再接入 `scripts/run_variants.py`；接入前不修改现有实验代码。

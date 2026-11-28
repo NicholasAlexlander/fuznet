@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""Standalone prototype of the v2 parameter-sequence generator.
+
+This file is not imported by scripts/run_variants.py.  It mirrors the current
+small-parameter pools so the generator can be reviewed and tested in isolation.
+
+Key decisions in this version:
+- Keep the place/route skeleton structure unchanged.
+- Double each phase's maximum action count and sample it from a flat truncated
+  normal centred on the old median (sigma = 0.75 * old maximum).
+- Cover every legal phase action and every place/route anchor parameter at
+  least once.  Coverage stopping is opt-in and only ends the coverage phase.
+- Prefer feature-related actions during coverage, then weight them 3x.
+- Reject near-duplicate plans with a 0.90 similarity threshold; after the retry
+  budget accept the least-similar candidate.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable, Sequence
+
+# ---------------------------------------------------------------------------
+# Pools mirrored from scripts/run_variants.py
+# ---------------------------------------------------------------------------
+
+LOGIC_DEFAULT = ['-retarget', '-propconst', '-sweep', '-bufg_opt', '-shift_register_opt']
+LOGIC_EXTRA = [
+    '-muxf_remap', '-carry_remap', '-control_set_merge',
+    '-merge_equivalent_drivers', '-remap', '-aggressive_remap',
+    '-resynth_remap', '-resynth_area', '-resynth_seq_area',
+    '-dsp_register_opt', '-bram_power_opt', '-memory_opt',
+    '-srl_remap_modes {{min_depth_ffs_to_srl 4}}',
+    '-srl_remap_modes {{max_depth_srl_to_ffs 4}}',
+    '-srl_remap_modes {{target_ff_util 20 target_lutram_util 50}}',
+    '-hier_fanout_limit 512', '-hier_fanout_limit 1024',
+]
+PHYSICAL_PRE_DEFAULT = ['-fanout_opt', '-placement_opt', '-restruct_opt', '-critical_cell_opt']
+PHYSICAL_POST_DEFAULT = ['-placement_opt', '-routing_opt', '-restruct_opt', '-critical_cell_opt']
+PHYSICAL_PRE = PHYSICAL_PRE_DEFAULT + [
+    '-dsp_register_opt', '-bram_register_opt', '-bram_enable_opt',
+    '-shift_register_opt', '-critical_pin_opt', '-hold_fix',
+    '-aggressive_hold_fix', '-insert_negative_edge_ffs', '-retime']
+PHYSICAL_POST = PHYSICAL_POST_DEFAULT + [
+    '-clock_opt', '-critical_pin_opt', '-hold_fix', '-aggressive_hold_fix',
+    '-insert_negative_edge_ffs', '-retime']
+POWER_SCOPES = ('all', 'reg', 'srl', 'bram', 'reg srl', 'none')
+LATE_LOGIC = ('-retarget', '-propconst', '-sweep')
+REROUTE_OPTIONS = ('-no_psir', '-no_timing_driven', '-tns_cleanup', '-preserve')
+PLACE_NO = ('-no_psip', '-no_bufg_opt', '-no_timing_driven')
+PLACE_CLOCK = ('balanced', 'intraSLR', 'interSLR')
+PLACE_NET = ('low', 'medium', 'high')
+ROUTE_TIMING = (None, '-no_timing_driven', '-tns_cleanup')
+
+PHASE_LIMITS = {'pre': 7, 'mid': 8, 'post': 4}
+SIGMA_FACTOR = 0.75
+SIMILARITY_THRESHOLD = 0.90
+SIMILARITY_RETRIES = 20
+FEATURE_WEIGHT = 3.0
+
+PLACE_NO_KEY = {switch: 'place:no_' + switch.lstrip('-') for switch in PLACE_NO}
+PLACE_CLOCK_KEY = {value: 'place:clock_vtree:' + value for value in PLACE_CLOCK}
+PLACE_NET_KEY = {value: 'place:net_delay:' + value for value in PLACE_NET}
+ROUTE_TIMING_KEY = {
+    '-no_timing_driven': 'route:no_timing_driven',
+    '-tns_cleanup': 'route:tns_cleanup',
+}
+PLACE_ANCHOR_KEYS = set(PLACE_NO_KEY.values()) | set(PLACE_CLOCK_KEY.values()) | set(PLACE_NET_KEY.values())
+ROUTE_ANCHOR_KEYS = set(ROUTE_TIMING_KEY.values()) | {'route:no_psir'}
+
+
+# ---------------------------------------------------------------------------
+# Actions, anchors, and plans
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Action:
+    key: str
+    commands: tuple[str, ...]
+    phase: str
+
+
+@dataclass
+class Plan:
+    pre: list[Action]
+    place: Action
+    place_keys: frozenset[str]
+    mid: list[Action]
+    route: Action
+    route_keys: frozenset[str]
+    post: list[Action]
+
+    def actions(self) -> list[Action]:
+        return [*self.pre, self.place, *self.mid, self.route, *self.post]
+
+    def commands(self) -> list[str]:
+        return [command for action in self.actions() for command in action.commands]
+
+    def sampled_actions(self) -> list[Action]:
+        return [action for action in (*self.pre, *self.mid, *self.post)
+                if not action.key.startswith('automatic:')]
+
+    def similarity_items(self) -> list[str]:
+        items = [action.key for action in self.pre]
+        items.append(self.place.key)
+        items.extend(action.key for action in self.mid)
+        items.append(self.route.key)
+        items.extend(action.key for action in self.post)
+        return items
+
+
+def _logic_action(phase: str, option: str) -> Action:
+    return Action(f'{phase}:opt_design {option}', (f'opt_design {option}',), phase)
+
+
+def _phys_action(phase: str, option: str) -> Action:
+    return Action(f'{phase}:phys_opt_design {option}', (f'phys_opt_design {option}',), phase)
+
+
+def _power_action(phase: str, scope: str) -> Action:
+    return Action(
+        f'{phase}:power:{scope}',
+        ('set_power_opt -cell_types none',
+         f'set_power_opt -cell_types {{{scope}}}',
+         'power_opt_design'),
+        phase,
+    )
+
+
+def build_pools() -> dict[str, list[Action]]:
+    pre = [_logic_action('pre', option) for option in LOGIC_DEFAULT + LOGIC_EXTRA]
+    pre += [_power_action('pre', scope) for scope in POWER_SCOPES]
+    mid = [_logic_action('mid', option) for option in LATE_LOGIC]
+    mid += [_power_action('mid', scope) for scope in POWER_SCOPES]
+    mid.append(Action('mid:place_design -post_place_opt', ('place_design -post_place_opt',), 'mid'))
+    mid += [_phys_action('mid', option) for option in PHYSICAL_PRE]
+    post = [_logic_action('post', option) for option in LATE_LOGIC]
+    post += [_phys_action('post', option) for option in PHYSICAL_POST]
+    post += [Action(f'post:route_design {option}', (f'route_design {option}',), 'post')
+             for option in REROUTE_OPTIONS]
+    return {'pre': pre, 'mid': mid, 'post': post}
+
+
+def make_place(*, switches: Sequence[str] = (), clock: str | None = None,
+               net: str | None = None) -> tuple[Action, frozenset[str]]:
+    if clock is not None:
+        command = f'place_design -clock_vtree_type {clock}'
+        keys = frozenset({PLACE_CLOCK_KEY[clock]})
+    elif net is not None:
+        command = f'place_design -net_delay_weight {net}'
+        keys = frozenset({PLACE_NET_KEY[net]})
+    else:
+        command = ' '.join(('place_design', *switches))
+        keys = frozenset(PLACE_NO_KEY[switch] for switch in switches)
+    return Action(f'anchor:place:{command}', (command,), 'anchor'), keys
+
+
+def make_route(*, timing: str | None = None, no_psir: bool = False) -> tuple[Action, frozenset[str]]:
+    parts = ['route_design']
+    keys: set[str] = set()
+    if timing is not None:
+        parts.append(timing)
+        keys.add(ROUTE_TIMING_KEY[timing])
+    if no_psir:
+        parts.append('-no_psir')
+        keys.add('route:no_psir')
+    command = ' '.join(parts)
+    return Action(f'anchor:route:{command}', (command,), 'anchor'), frozenset(keys)
+
+
+# ---------------------------------------------------------------------------
+# Length distribution
+# ---------------------------------------------------------------------------
+
+_LENGTH_WEIGHTS: dict[int, list[float]] = {}
+
+
+def length_weights(limit: int, sigma_factor: float = SIGMA_FACTOR) -> list[float]:
+    """Truncated discrete normal on [0, 2*limit], mean limit/2."""
+    if limit not in _LENGTH_WEIGHTS:
+        mean = limit / 2
+        sigma = sigma_factor * limit
+        raw = [math.exp(-0.5 * ((value - mean) / sigma) ** 2)
+               for value in range(0, 2 * limit + 1)]
+        total = sum(raw)
+        _LENGTH_WEIGHTS[limit] = [value / total for value in raw]
+    return _LENGTH_WEIGHTS[limit]
+
+
+def sample_length(limit: int, rng: random.Random) -> int:
+    return rng.choices(range(0, 2 * limit + 1), weights=length_weights(limit), k=1)[0]
+
+
+# ---------------------------------------------------------------------------
+# Features and the professional policy
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Features:
+    has_carry: bool = False
+    has_muxf: bool = False
+    has_srl: bool = False
+    has_dsp: bool = False
+    has_bram: bool = False
+    lut_count: int = 0
+    reg_count: int = 0
+    max_fanout: int = 0
+
+
+def features_from_case(data: dict) -> Features:
+    counts = data.get('primitive_counts') or {}
+    features = data.get('features') or {}
+
+    def has_prefix(prefix: str) -> bool:
+        return any(str(name).startswith(prefix) for name in counts)
+
+    return Features(
+        has_carry=int(counts.get('CARRY4', 0)) > 0,
+        has_muxf=has_prefix('MUXF'),
+        has_srl=has_prefix('SRL'),
+        has_dsp=int(counts.get('DSP48E1', 0)) > 0,
+        has_bram=has_prefix('RAMB'),
+        lut_count=int(features.get('lut', 0) or 0),
+        reg_count=int(features.get('registers', 0) or 0),
+        max_fanout=int(data.get('max_fanout', 0) or 0),
+    )
+
+
+MUST_RULES = (
+    (lambda f: f.has_carry, 'pre:opt_design -carry_remap'),
+    (lambda f: f.has_muxf, 'pre:opt_design -muxf_remap'),
+    (lambda f: f.has_srl, 'pre:opt_design -shift_register_opt'),
+    (lambda f: f.has_srl, 'pre:opt_design -srl_remap_modes {{max_depth_srl_to_ffs 4}}'),
+    (lambda f: f.has_dsp, 'pre:opt_design -dsp_register_opt'),
+    (lambda f: f.has_bram, 'pre:opt_design -bram_power_opt'),
+    (lambda f: f.has_bram, 'mid:phys_opt_design -bram_register_opt'),
+    (lambda f: f.has_bram, 'mid:phys_opt_design -bram_enable_opt'),
+)
+
+WEIGHT_RULES = (
+    (lambda f: f.has_srl, 'mid:phys_opt_design -shift_register_opt', 2.0),
+    (lambda f: f.has_dsp, 'mid:phys_opt_design -dsp_register_opt', 2.0),
+    (lambda f: f.lut_count >= 8, 'pre:opt_design -remap', 2.0),
+    (lambda f: f.lut_count >= 8, 'pre:opt_design -aggressive_remap', 2.0),
+    (lambda f: f.lut_count >= 8, 'pre:opt_design -resynth_remap', 2.0),
+    (lambda f: f.lut_count >= 8, 'pre:opt_design -resynth_area', 2.0),
+    (lambda f: f.reg_count >= 8, 'pre:opt_design -control_set_merge', 2.0),
+    (lambda f: f.reg_count >= 8, 'pre:opt_design -merge_equivalent_drivers', 2.0),
+    (lambda f: f.reg_count >= 8, 'mid:phys_opt_design -retime', 2.0),
+    (lambda f: f.reg_count >= 8, 'post:phys_opt_design -retime', 2.0),
+    (lambda f: f.max_fanout >= 512, 'pre:opt_design -hier_fanout_limit 512', 3.0),
+    (lambda f: f.max_fanout >= 512, 'mid:phys_opt_design -fanout_opt', 3.0),
+)
+
+
+class FeaturePolicy:
+    def __init__(self, features: Features):
+        self.features = features
+        self.must = {key for predicate, key in MUST_RULES if predicate(features)}
+        self.weights: dict[str, float] = {}
+        for predicate, key, weight in WEIGHT_RULES:
+            if predicate(features):
+                self.weights[key] = max(self.weights.get(key, 1.0), weight)
+
+    def weight(self, key: str) -> float:
+        if key in self.must:
+            return FEATURE_WEIGHT
+        return self.weights.get(key, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# Similarity
+# ---------------------------------------------------------------------------
+
+def lcs_length(left: Sequence[str], right: Sequence[str]) -> int:
+    if not left or not right:
+        return 0
+    previous = [0] * (len(right) + 1)
+    for item in left:
+        current = [0]
+        for index, other in enumerate(right, start=1):
+            if item == other:
+                current.append(previous[index - 1] + 1)
+            else:
+                current.append(max(previous[index], current[-1]))
+        previous = current
+    return previous[-1]
+
+
+def similarity(left: Plan, right: Plan) -> float:
+    left_items = left.similarity_items()
+    right_items = right.similarity_items()
+    left_counts = Counter(left_items)
+    right_counts = Counter(right_items)
+    intersection = sum((left_counts & right_counts).values())
+    union = sum((left_counts | right_counts).values())
+    jaccard = intersection / union if union else 1.0
+    order = lcs_length(left_items, right_items) / max(len(left_items), len(right_items), 1)
+    length = 1 - abs(len(left_items) - len(right_items)) / max(len(left_items), len(right_items), 1)
+    return 0.6 * jaccard + 0.3 * order + 0.1 * length
+
+
+# ---------------------------------------------------------------------------
+# Coverage
+# ---------------------------------------------------------------------------
+
+class CoverageTracker:
+    def __init__(self, pools: dict[str, list[Action]], anchor_keys: set[str]):
+        self.keys: set[str] = set(anchor_keys)
+        for pool in pools.values():
+            self.keys.update(action.key for action in pool)
+        self.counts: Counter[str] = Counter()
+
+    def record(self, plan: Plan) -> None:
+        for action in plan.sampled_actions():
+            self.counts[action.key] += 1
+        self.counts.update(plan.place_keys)
+        self.counts.update(plan.route_keys)
+
+    def remaining(self) -> list[str]:
+        return sorted(key for key in self.keys if self.counts[key] == 0)
+
+    def complete(self) -> bool:
+        return all(self.counts[key] > 0 for key in self.keys)
+
+
+# ---------------------------------------------------------------------------
+# Generator
+# ---------------------------------------------------------------------------
+
+class Generator:
+    def __init__(self, features: Features | None = None, *, seed: int = 0,
+                 coverage_stop: bool = False,
+                 similarity_threshold: float = SIMILARITY_THRESHOLD,
+                 similarity_retries: int = SIMILARITY_RETRIES):
+        self.rng = random.Random(seed)
+        self.pools = build_pools()
+        self.coverage = CoverageTracker(self.pools, PLACE_ANCHOR_KEYS | ROUTE_ANCHOR_KEYS)
+        self.policy = FeaturePolicy(features or Features())
+        self.policy.must &= self.coverage.keys
+        self.coverage_stop = coverage_stop
+        self.similarity_threshold = similarity_threshold
+        self.similarity_retries = similarity_retries
+        self.archive: list[Plan] = []
+        self.stats: Counter[str] = Counter({
+            'coverage_plans': 0,
+            'random_plans': 0,
+            'similarity_rejections': 0,
+            'accepted_least_similar': 0,
+        })
+        self.last_similarity = 0.0
+
+    # -- public API --------------------------------------------------------
+
+    def next_plan(self) -> Plan:
+        if not self.coverage.complete():
+            plan = self._coverage_plan()
+            self.coverage.record(plan)
+            self.archive.append(plan)
+            self.stats['coverage_plans'] += 1
+            return plan
+        plan = self._filtered_random_plan()
+        self.archive.append(plan)
+        self.stats['random_plans'] += 1
+        return plan
+
+    def coverage_complete(self) -> bool:
+        return self.coverage.complete()
+
+    def coverage_remaining(self) -> int:
+        return len(self.coverage.remaining())
+
+    def should_stop(self) -> bool:
+        return self.coverage_stop and self.coverage.complete()
+
+    # -- coverage phase ----------------------------------------------------
+
+    def _coverage_plan(self) -> Plan:
+        pre = self._coverage_phase('pre')
+        mid = self._coverage_phase('mid')
+        post = self._expand_post(self._coverage_phase('post'))
+        place, place_keys = self._coverage_place()
+        route, route_keys = self._coverage_route()
+        return Plan(pre, place, place_keys, mid, route, route_keys, post)
+
+    def _coverage_phase(self, phase: str) -> list[Action]:
+        pool = self.pools[phase]
+        limit = PHASE_LIMITS[phase]
+        uncovered = [action for action in pool if self.coverage.counts[action.key] == 0]
+        uncovered.sort(key=lambda action: (action.key not in self.policy.must, action.key))
+        chunk = uncovered[:2 * limit]
+        target = max(len(chunk), sample_length(limit, self.rng))
+        target = min(target, 2 * limit)
+        selected = list(chunk)
+        while len(selected) < target:
+            selected.append(self._weighted_choice(pool))
+        self.rng.shuffle(selected)
+        return selected
+
+    def _coverage_place(self) -> tuple[Action, frozenset[str]]:
+        uncovered_no = [switch for switch, key in PLACE_NO_KEY.items()
+                        if self.coverage.counts[key] == 0]
+        if uncovered_no:
+            return make_place(switches=uncovered_no)
+        uncovered_clock = [value for value, key in PLACE_CLOCK_KEY.items()
+                          if self.coverage.counts[key] == 0]
+        if uncovered_clock:
+            return make_place(clock=self.rng.choice(uncovered_clock))
+        uncovered_net = [value for value, key in PLACE_NET_KEY.items()
+                        if self.coverage.counts[key] == 0]
+        if uncovered_net:
+            return make_place(net=self.rng.choice(uncovered_net))
+        return self._random_place()
+
+    def _coverage_route(self) -> tuple[Action, frozenset[str]]:
+        uncovered_timing = [timing for timing in ROUTE_TIMING
+                            if timing is not None
+                            and self.coverage.counts[ROUTE_TIMING_KEY[timing]] == 0]
+        timing = (self.rng.choice(uncovered_timing) if uncovered_timing
+                  else self.rng.choice(ROUTE_TIMING))
+        no_psir = (self.coverage.counts['route:no_psir'] == 0 or self.rng.random() < .5)
+        return make_route(timing=timing, no_psir=no_psir)
+
+    # -- random phase ------------------------------------------------------
+
+    def _random_plan(self) -> Plan:
+        pre = self._random_phase('pre')
+        mid = self._random_phase('mid')
+        post = self._expand_post(self._random_phase('post'))
+        place, place_keys = self._random_place()
+        route, route_keys = self._random_route()
+        return Plan(pre, place, place_keys, mid, route, route_keys, post)
+
+    def _random_phase(self, phase: str) -> list[Action]:
+        limit = PHASE_LIMITS[phase]
+        count = sample_length(limit, self.rng)
+        return [self._weighted_choice(self.pools[phase]) for _ in range(count)]
+
+    def _random_place(self) -> tuple[Action, frozenset[str]]:
+        branch = self.rng.random()
+        if branch < .2:
+            return make_place(clock=self.rng.choice(PLACE_CLOCK))
+        if branch < .4:
+            return make_place(net=self.rng.choice(PLACE_NET))
+        switches = [switch for switch in PLACE_NO if self.rng.random() < .5]
+        return make_place(switches=switches)
+
+    def _random_route(self) -> tuple[Action, frozenset[str]]:
+        return make_route(timing=self.rng.choice(ROUTE_TIMING),
+                          no_psir=self.rng.random() < .5)
+
+    def _weighted_choice(self, pool: Sequence[Action]) -> Action:
+        weights = [self.policy.weight(action.key) for action in pool]
+        return self.rng.choices(list(pool), weights=weights, k=1)[0]
+
+    def _expand_post(self, actions: Iterable[Action]) -> list[Action]:
+        expanded: list[Action] = []
+        for action in actions:
+            expanded.append(action)
+            if action.key.startswith('post:opt_design '):
+                expanded.append(self._repair_action())
+                if self.rng.random() < .5:
+                    expanded.append(self._cleanup_action())
+        return expanded
+
+    def _repair_action(self) -> Action:
+        parts = ['route_design']
+        timing = self.rng.choice((None, '-no_timing_driven'))
+        if timing is not None:
+            parts.append(timing)
+        if self.rng.random() < .5:
+            parts.append('-no_psir')
+        command = ' '.join(parts)
+        return Action(f'automatic:repair:{command}', (command,), 'post')
+
+    def _cleanup_action(self) -> Action:
+        command = 'route_design -tns_cleanup'
+        if self.rng.random() < .5:
+            command += ' -no_psir'
+        return Action(f'automatic:cleanup:{command}', (command,), 'post')
+
+    # -- similarity --------------------------------------------------------
+
+    def _filtered_random_plan(self) -> Plan:
+        signatures = {tuple(plan.similarity_items()) for plan in self.archive}
+        best: Plan | None = None
+        best_similarity = 2.0
+        for _ in range(self.similarity_retries + 1):
+            plan = self._random_plan()
+            signature = tuple(plan.similarity_items())
+            if not self.archive:
+                self.last_similarity = 0.0
+                return plan
+            current = max(similarity(plan, old) for old in self.archive)
+            if current < self.similarity_threshold and signature not in signatures:
+                self.last_similarity = current
+                return plan
+            self.stats['similarity_rejections'] += 1
+            if current < best_similarity:
+                best = plan
+                best_similarity = current
+        self.stats['accepted_least_similar'] += 1
+        self.last_similarity = best_similarity
+        return best if best is not None else self._random_plan()
+
+
+# ---------------------------------------------------------------------------
+# Demo / CLI
+# ---------------------------------------------------------------------------
+
+def demo(features: Features, plans: int = 12, seed: int = 1) -> None:
+    generator = Generator(features, seed=seed)
+    for index in range(plans):
+        plan = generator.next_plan()
+        print(f'plan {index + 1}: place={plan.place.commands[0]!r} '
+              f'route={plan.route.commands[0]!r} '
+              f'pre/mid/post={len(plan.pre)}/{len(plan.mid)}/{len(plan.post)} '
+              f'coverage_remaining={generator.coverage_remaining()}')
+        if index < 2:
+            for command in plan.commands():
+                print('   ', command)
+    print('stats:', dict(generator.stats))
+    print('coverage complete:', generator.coverage_complete())
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--case', type=Path, help='case.json from a fuznet case')
+    parser.add_argument('--plans', type=int, default=12)
+    parser.add_argument('--seed', type=int, default=1)
+    args = parser.parse_args()
+    if args.case:
+        features = features_from_case(json.loads(args.case.read_text()))
+    else:
+        features = Features(has_carry=True, has_srl=True, lut_count=8, reg_count=8)
+    demo(features, plans=args.plans, seed=args.seed)
+
+
+if __name__ == '__main__':
+    main()

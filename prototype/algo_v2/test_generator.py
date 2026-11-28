@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+import copy
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import generator as g
+
+
+class LengthDistribution(unittest.TestCase):
+    def test_weights_are_truncated_and_flat(self):
+        expected_means = {7: 5.26, 8: 6.03, 4: 2.94}
+        for limit in (7, 8, 4):
+            weights = g.length_weights(limit)
+            self.assertEqual(len(weights), 2 * limit + 1)
+            self.assertAlmostEqual(sum(weights), 1.0, places=9)
+            uniform = 1 / (2 * limit + 1)
+            center = weights[limit // 2]
+            self.assertGreater(center, uniform)
+            mean = sum(index * weight for index, weight in enumerate(weights))
+            self.assertAlmostEqual(mean, expected_means[limit], delta=0.15)
+
+    def test_samples_stay_in_range(self):
+        rng = g.random.Random(1)
+        for limit in (7, 8, 4):
+            values = [g.sample_length(limit, rng) for _ in range(1000)]
+            self.assertGreaterEqual(min(values), 0)
+            self.assertLessEqual(max(values), 2 * limit)
+
+
+class Coverage(unittest.TestCase):
+    def test_universe_sizes(self):
+        pools = g.build_pools()
+        self.assertEqual(len(pools['pre']), 28)
+        self.assertEqual(len(pools['mid']), 23)
+        self.assertEqual(len(pools['post']), 17)
+        coverage = g.CoverageTracker(pools, g.PLACE_ANCHOR_KEYS | g.ROUTE_ANCHOR_KEYS)
+        self.assertEqual(len(coverage.keys), 28 + 23 + 17 + 12)
+        self.assertFalse(coverage.complete())
+
+    def test_full_coverage_and_must_items(self):
+        features = g.Features(has_carry=True, has_srl=True, has_dsp=True,
+                              has_bram=True, lut_count=8, reg_count=8)
+        gen = g.Generator(features, seed=7)
+        for _ in range(40):
+            if gen.coverage_complete():
+                break
+            gen.next_plan()
+        self.assertTrue(gen.coverage_complete())
+        self.assertEqual(gen.coverage_remaining(), 0)
+        self.assertLessEqual(gen.stats['coverage_plans'], 20)
+        for key in g.PLACE_ANCHOR_KEYS | g.ROUTE_ANCHOR_KEYS:
+            self.assertGreater(gen.coverage.counts[key], 0, key)
+        for key in ('pre:opt_design -carry_remap',
+                    'pre:opt_design -shift_register_opt',
+                    'pre:opt_design -srl_remap_modes {{max_depth_srl_to_ffs 4}}',
+                    'pre:opt_design -dsp_register_opt',
+                    'pre:opt_design -bram_power_opt',
+                    'mid:phys_opt_design -bram_register_opt',
+                    'mid:phys_opt_design -bram_enable_opt'):
+            self.assertGreater(gen.coverage.counts[key], 0, key)
+
+    def test_coverage_stop_is_opt_in(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=3)
+        while not gen.coverage_complete():
+            gen.next_plan()
+        self.assertFalse(gen.should_stop())
+        stopped = g.Generator(g.Features(has_carry=True), seed=3, coverage_stop=True)
+        while not stopped.coverage_complete():
+            stopped.next_plan()
+        self.assertTrue(stopped.should_stop())
+
+
+class Similarity(unittest.TestCase):
+    def test_identical_plan_is_maximally_similar(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1)
+        plan = gen.next_plan()
+        self.assertAlmostEqual(g.similarity(plan, plan), 1.0)
+
+    def test_accepts_least_similar_after_retries(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1,
+                          similarity_retries=2)
+        archive_plan = gen.next_plan()
+        gen.archive = [archive_plan]
+
+        def duplicate():
+            return copy.deepcopy(archive_plan)
+
+        gen._random_plan = duplicate
+        result = gen._filtered_random_plan()
+        self.assertIsNotNone(result)
+        self.assertGreaterEqual(gen.stats['accepted_least_similar'], 1)
+        self.assertGreaterEqual(gen.stats['similarity_rejections'], 1)
+
+    def test_distinct_plans_are_below_threshold(self):
+        gen = g.Generator(g.Features(), seed=2)
+        plans = [gen.next_plan() for _ in range(8)]
+        values = [g.similarity(a, b) for i, a in enumerate(plans) for b in plans[i + 1:]]
+        self.assertLess(max(values), 0.95)
+
+
+class Policies(unittest.TestCase):
+    def test_case_features(self):
+        data = {
+            'primitive_counts': {'CARRY4': 2, 'SRL16E': 3, 'DSP48E1': 1,
+                                 'RAMB36E1': 1, 'MUXF5': 1},
+            'features': {'lut': 10, 'registers': 8},
+        }
+        features = g.features_from_case(data)
+        self.assertTrue(features.has_carry)
+        self.assertTrue(features.has_srl)
+        self.assertTrue(features.has_dsp)
+        self.assertTrue(features.has_bram)
+        self.assertTrue(features.has_muxf)
+        self.assertEqual(features.lut_count, 10)
+        self.assertEqual(features.reg_count, 8)
+
+    def test_must_items_get_feature_weight(self):
+        policy = g.FeaturePolicy(g.Features(has_carry=True))
+        self.assertIn('pre:opt_design -carry_remap', policy.must)
+        self.assertEqual(policy.weight('pre:opt_design -carry_remap'), g.FEATURE_WEIGHT)
+        self.assertEqual(policy.weight('pre:opt_design -propconst'), 1.0)
+
+    def test_automatic_actions_are_not_coverage_items(self):
+        gen = g.Generator(g.Features(), seed=4)
+        plan = gen.next_plan()
+        automatic = {action.key for action in plan.post if action.key.startswith('automatic:')}
+        self.assertTrue(automatic)  # the first coverage plan contains post logic actions
+        self.assertFalse(automatic & gen.coverage.keys)
+        self.assertTrue(all(not action.key.startswith('automatic:')
+                            for action in plan.sampled_actions()))
+
+
+class Determinism(unittest.TestCase):
+    def test_same_seed_same_plans(self):
+        left = g.Generator(g.Features(has_carry=True, has_srl=True), seed=11)
+        right = g.Generator(g.Features(has_carry=True, has_srl=True), seed=11)
+        for _ in range(12):
+            self.assertEqual(left.next_plan().commands(), right.next_plan().commands())
+
+
+if __name__ == '__main__':
+    unittest.main()
