@@ -1,8 +1,9 @@
 # Algorithm v2 prototype
 
-Status: iteration 2, review only.  
+Status: iteration 3, review only.  
 Branch: `design/algo-v2`.  
-Not wired into `scripts/run_variants.py`.
+The prototype is also wired into the experiment runner as
+`--sequence-mode skeleton-random-v2`; existing modes are unchanged.
 
 ## 1. 目标与边界
 
@@ -144,26 +145,67 @@ similarity = 0.6 * jaccard + 0.3 * order + 0.1 * length
 - 覆盖计划不做相似度过滤，因为它们本来就按覆盖块构造；随机阶段才过滤。
 - 精确重复也会被 0.90 阈值挡住（相似度 1.0）。
 
+### 6.1 在线反馈（iteration 3）
+
+生成不再是“先生成 80 条再跑”，而是“生成一条、跑一条、反馈一条”。
+
+每条验证结果转成 `Outcome`：
+
+```text
+status        simulation_pass / miter_counterexample_candidate / implementation_error
+mismatch      (cycle, triggered wires) 或 None
+export_hash   规范化 impl.v 的哈希
+crash         是否是 Vivado 段错误/异常终止
+```
+
+生成器新增两个入口：
+
+- `record_known_group(outcome)`：把 `original` / `explicit-default` 对照命中的组记为已知组；
+- `record_outcome(plan, outcome)`：根据变体结果更新权重。
+
+规则：
+
+| 结果 | 处理 |
+|---|---|
+| 已知组重复命中 | 降低该计划所有动作的权重（0.5×），缩短后续长度（`length_scale -= 0.05`） |
+| 新功能组 | 记录组；给该计划动作一个小幅 boost（1.5×），长度略增（`length_scale += 0.1`） |
+| 工具崩溃 | 记录 `crashes`；惩罚该计划动作，缩短长度 |
+| 通过 | 只计数，不改变权重 |
+
+`length_scale` 限制在 `0.7–1.25`，作用于三阶段的采样长度。boost 在每个计划生成后衰减
+一半，避免长期偏向同一条序列。`-carry_remap` 这类被反复确认的参数会从 3× 权重逐步
+降到 1× 以下。
+
+运行器在 `scripts/run_variants.py` 中改成惰性生成：每次拿到一条结果、调用
+`record_outcome` 后才生成下一条。断点续跑时，已经缓存的 `result.json` 会重新喂回
+`record_outcome` / `record_known_group`，保证续跑后的反馈状态和原运行一致。
+
+序列相似度 0.90 仍保留为近似重复的兜底；主要去重已经改成**结果组**
+（cycle + wires），不再主要依赖动作序列相似度。
+
 ## 7. 生成流程
 
 ```text
 每个网表：
   1. features_from_case(case.json)
-  2. 初始化 CoverageTracker + FeaturePolicy
-  3. while 覆盖未完成:
+  2. 先跑 original / explicit-default 对照
+     命中的 cycle + wires 记为 known_groups
+  3. 覆盖阶段:
         生成覆盖计划
         优先未覆盖动作 / 必选参数
         记录覆盖
-  4. while 未到条数/时间预算:
-        采样扁正态长度
-        加权采样三阶段动作
+        每条结果喂回 record_outcome
+  4. 在线随机阶段:
+        采样扁正态长度（受 length_scale 影响）
+        加权采样三阶段动作（已有已知组惩罚）
         采样布局/布线锚点
         插入 repair / reroute_cleanup
         相似度过滤
+        跑完一条 → record_outcome → 再生成下一条
   5. 输出统计
 ```
 
-`coverage_stop=True` 时在第 3 步完成后停止。
+`coverage_stop=True` 时覆盖完成后停止；默认关闭。
 
 ## 8. 代码结构
 
@@ -171,10 +213,17 @@ similarity = 0.6 * jaccard + 0.3 * order + 0.1 * length
 prototype/algo_v2/
 ├── __init__.py
 ├── generator.py          # 独立原型，可运行、可测试
-├── test_generator.py     # 13 项离线测试
+├── test_generator.py     # 18 项离线测试
 ├── offline_validation.py # 与现有 generate_tcl 对接的离线验证
 ├── VALIDATION.md         # iteration 2 的 8 案例验证结果
 └── README.md             # 本文档
+```
+
+运行器集成：
+
+```text
+scripts/run_variants.py  --sequence-mode skeleton-random-v2
+scripts/run_pilot.py     fixed / skeleton / v2 三组试点调度
 ```
 
 主要类：
@@ -208,10 +257,12 @@ python3 prototype/algo_v2/test_generator.py -v
 
 - 锚点覆盖按参数项，不覆盖所有合法组合；例如 `-clock_vtree_type` 与 `-no_psip` 的组合不在覆盖表里。
 - 覆盖宇宙包含 BRAM/DSP 等在当前网表上可能是空操作的参数；用户选择覆盖所有合法动作，因此这是有意保留的。
-- 相似度是启发式；0.90 很宽松，主要挡近似完全重复。
-- 专业性规则是静态启发式，尚未使用时序、负 slack、拥塞等动态特征。
-- 覆盖计划和随机阶段都会改变原有纯随机分布；建议在正式实验中保留“无覆盖/无专业性”的对照臂。
+- 覆盖经济性尚未改：仍然约 7 条覆盖计划，低价值锚点和空操作参数仍会出现在前几条。
+- 特征规则本身仍是静态的；iteration 3 通过结果反馈做衰减，但还没有“CARRY4 的 CI 非常量”这类结构条件。
+- 序列相似度 0.90 仍作为近似重复的兜底；主要去重已改为结果组（cycle + wires）。
+- v2 统计里有 `crashes`，但试点汇总的 `implementation_errors` 仍包含崩溃；正式实验需要把 rare/crash 与功能 Bug 分开。
 - `fixed` 不改，因此 A/B 比较时应明确收益来自长度、覆盖、专业性还是算法结构。
+- 这轮试点显示原始命中数会被已知 `-carry_remap` 饱和；正式比较必须按结果组/根因去重。
 
 ## 11. 迭代约定
 
@@ -224,3 +275,4 @@ python3 prototype/algo_v2/test_generator.py -v
 
 - **Iteration 1 (2026-11-28)**：独立生成器、覆盖、专业性、相似度、长度分布；12 项测试。
 - **Iteration 2 (2026-11-29)**：增加 `Plan.to_stages()`，与现有 `generate_tcl()` 对接；在 8 个 ladder 案例上生成 1024 条计划，0 个 Tcl 错误，覆盖全部合法动作和锚点参数，7 条计划完成覆盖。详见 [VALIDATION.md](VALIDATION.md)。
+- **Iteration 3 (2026-11-29)**：加入在线反馈、已知组惩罚、新组 boost、崩溃惩罚、长度自适应、对照组种子，以及断点续跑时的缓存结果回放；运行器支持 `--sequence-mode skeleton-random-v2`。18 项原型测试通过；在线/续跑烟测通过。

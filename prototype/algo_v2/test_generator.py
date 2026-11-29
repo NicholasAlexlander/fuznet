@@ -159,6 +159,56 @@ class Policies(unittest.TestCase):
                             for action in plan.sampled_actions()))
 
 
+class Feedback(unittest.TestCase):
+    def test_known_group_penalizes_repeats(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1)
+        plan = gen.next_plan()
+        key = plan.sampled_actions()[0].key
+        group = (0, ('_85_',))
+        gen.record_known_group(g.Outcome('miter_counterexample_candidate', mismatch=group))
+        before = gen.policy.weight(key)
+        gen.record_outcome(plan, g.Outcome('miter_counterexample_candidate', mismatch=group))
+        self.assertLess(gen.policy.weight(key), before)
+        self.assertEqual(gen.stats['known_repeats'], 1)
+        self.assertEqual(gen.stats['new_groups'], 0)
+        self.assertLess(gen.length_scale, 1.0)
+
+    def test_new_group_boosts_and_records(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1)
+        plan = gen.next_plan()
+        key = plan.sampled_actions()[0].key
+        before = gen.policy.weight(key)
+        group = (0, ('_42_',))
+        gen.record_outcome(plan, g.Outcome('miter_counterexample_candidate', mismatch=group))
+        self.assertIn(group, gen.known_groups)
+        self.assertEqual(gen.stats['new_groups'], 1)
+        self.assertGreater(gen.policy.weight(key), before)
+
+    def test_crash_penalizes_and_shortens(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1)
+        plan = gen.next_plan()
+        key = plan.sampled_actions()[0].key
+        before = gen.policy.weight(key)
+        gen.record_outcome(plan, g.Outcome('implementation_error', crash=True))
+        self.assertEqual(gen.stats['crashes'], 1)
+        self.assertLess(gen.policy.weight(key), before)
+        self.assertLess(gen.length_scale, 1.0)
+
+    def test_control_group_makes_later_hit_known(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1)
+        group = (3, ('_086_',))
+        gen.record_known_group(g.Outcome('miter_counterexample_candidate', mismatch=group))
+        plan = gen.next_plan()
+        gen.record_outcome(plan, g.Outcome('miter_counterexample_candidate', mismatch=group))
+        self.assertEqual(gen.stats['known_repeats'], 1)
+        self.assertEqual(gen.stats['new_groups'], 0)
+
+    def test_length_scale_zero_empties_random_phase(self):
+        gen = g.Generator(g.Features(), seed=1)
+        gen.length_scale = 0.0
+        self.assertEqual(gen._random_phase('pre'), [])
+
+
 class Determinism(unittest.TestCase):
     def test_same_seed_same_plans(self):
         left = g.Generator(g.Features(has_carry=True, has_srl=True), seed=11)

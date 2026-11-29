@@ -160,6 +160,15 @@ class Plan:
         return stages
 
 
+@dataclass(frozen=True)
+class Outcome:
+    """One verification outcome fed back into the generator."""
+    status: str
+    mismatch: tuple[int, tuple[str, ...]] | None = None
+    export_hash: str | None = None
+    crash: bool = False
+
+
 def _logic_action(phase: str, option: str) -> Action:
     return Action(f'{phase}:opt_design {option}', (f'opt_design {option}',), phase)
 
@@ -312,11 +321,27 @@ class FeaturePolicy:
         for predicate, key, weight in WEIGHT_RULES:
             if predicate(features):
                 self.weights[key] = max(self.weights.get(key, 1.0), weight)
+        self.penalty: dict[str, float] = {}
+        self.boost: dict[str, float] = {}
 
     def weight(self, key: str) -> float:
-        if key in self.must:
-            return FEATURE_WEIGHT
-        return self.weights.get(key, 1.0)
+        base = FEATURE_WEIGHT if key in self.must else self.weights.get(key, 1.0)
+        value = base * self.penalty.get(key, 1.0) * self.boost.get(key, 1.0)
+        return max(0.05, min(5.0, value))
+
+    def penalize(self, keys: Iterable[str], factor: float = 0.5) -> None:
+        for key in keys:
+            self.penalty[key] = max(0.1, self.penalty.get(key, 1.0) * factor)
+
+    def boost_keys(self, keys: Iterable[str], factor: float = 1.5) -> None:
+        for key in keys:
+            self.boost[key] = min(3.0, self.boost.get(key, 1.0) * factor)
+
+    def decay(self) -> None:
+        for key in list(self.boost):
+            self.boost[key] *= 0.5
+            if self.boost[key] < 1.01:
+                del self.boost[key]
 
 
 # ---------------------------------------------------------------------------
@@ -393,11 +418,18 @@ class Generator:
         self.similarity_threshold = similarity_threshold
         self.similarity_retries = similarity_retries
         self.archive: list[Plan] = []
+        self.known_groups: set[tuple[int, tuple[str, ...]]] = set()
+        self.known_exports: set[str] = set()
+        self.length_scale = 1.0
         self.stats: Counter[str] = Counter({
             'coverage_plans': 0,
             'random_plans': 0,
             'similarity_rejections': 0,
             'accepted_least_similar': 0,
+            'known_repeats': 0,
+            'new_groups': 0,
+            'crashes': 0,
+            'passes': 0,
         })
         self.last_similarity = 0.0
 
@@ -409,11 +441,45 @@ class Generator:
             self.coverage.record(plan)
             self.archive.append(plan)
             self.stats['coverage_plans'] += 1
-            return plan
-        plan = self._filtered_random_plan()
-        self.archive.append(plan)
-        self.stats['random_plans'] += 1
+        else:
+            plan = self._filtered_random_plan()
+            self.archive.append(plan)
+            self.stats['random_plans'] += 1
+        self.policy.decay()
         return plan
+
+    def record_known_group(self, outcome: Outcome) -> None:
+        """Seed known groups from controls; no action penalty because there is no v2 plan."""
+        if outcome.mismatch is not None:
+            self.known_groups.add(outcome.mismatch)
+        if outcome.export_hash is not None:
+            self.known_exports.add(outcome.export_hash)
+
+    def record_outcome(self, plan: Plan, outcome: Outcome) -> None:
+        """Update weights after one verification result."""
+        keys = self._plan_keys(plan)
+        if outcome.crash:
+            self.stats['crashes'] += 1
+            self.policy.penalize(keys, 0.5)
+            self.length_scale = max(0.7, self.length_scale - 0.1)
+            return
+        if outcome.mismatch is None:
+            self.stats['passes'] += 1
+            return
+        if outcome.mismatch in self.known_groups:
+            self.stats['known_repeats'] += 1
+            self.policy.penalize(keys, 0.5)
+            self.length_scale = max(0.7, self.length_scale - 0.05)
+        else:
+            self.known_groups.add(outcome.mismatch)
+            self.stats['new_groups'] += 1
+            self.policy.boost_keys(keys, 1.5)
+            self.length_scale = min(1.25, self.length_scale + 0.1)
+        if outcome.export_hash is not None:
+            self.known_exports.add(outcome.export_hash)
+
+    def _plan_keys(self, plan: Plan) -> list[str]:
+        return [action.key for action in plan.sampled_actions()] + [plan.place.key, plan.route.key]
 
     def coverage_complete(self) -> bool:
         return self.coverage.complete()
@@ -440,7 +506,7 @@ class Generator:
         uncovered = [action for action in pool if self.coverage.counts[action.key] == 0]
         uncovered.sort(key=lambda action: (action.key not in self.policy.must, action.key))
         chunk = uncovered[:2 * limit]
-        target = max(len(chunk), sample_length(limit, self.rng))
+        target = max(len(chunk), self._scaled_length(limit))
         target = min(target, 2 * limit)
         selected = list(chunk)
         while len(selected) < target:
@@ -484,8 +550,12 @@ class Generator:
 
     def _random_phase(self, phase: str) -> list[Action]:
         limit = PHASE_LIMITS[phase]
-        count = sample_length(limit, self.rng)
+        count = self._scaled_length(limit)
         return [self._weighted_choice(self.pools[phase]) for _ in range(count)]
+
+    def _scaled_length(self, limit: int) -> int:
+        count = sample_length(limit, self.rng)
+        return max(0, min(2 * limit, int(round(count * self.length_scale))))
 
     def _random_place(self) -> tuple[Action, frozenset[str]]:
         branch = self.rng.random()
@@ -572,6 +642,8 @@ def demo(features: Features, plans: int = 12, seed: int = 1) -> None:
                 print('   ', command)
     print('stats:', dict(generator.stats))
     print('coverage complete:', generator.coverage_complete())
+    print('length scale:', generator.length_scale)
+    print('known groups:', len(generator.known_groups))
 
 
 def main() -> None:
