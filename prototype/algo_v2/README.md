@@ -304,6 +304,9 @@ iteration 6 烟测（a9/a8，v2，最多 80 条；routing 误判修复后）：
 - 特征覆盖矩阵：所有 expected 特征×参数都已覆盖；full legal 66/80，缺的 14 项是已知输入主动跳过的空操作/锚点。
 - a8 的 1 条 tool_crash 是 variant-017（returncode 139），不是 routing；补线规则没有覆盖崩溃，崩溃仍单独分类。
 - 失败分类修复后，不再把 Tcl 回显的检查文本当成 routing failure。
+- 用 iteration 5 的 a8 `variant-021` 原序列重新生成 Tcl 复跑：条件补线实际执行，
+  最终 0 routing errors、`VARIANT_COMPLETE`。目录：
+  `labs/analysis-reroute-fix-20261128/a8-variant-021-physical-repair/`。
 
 ## 7. 生成流程
 
