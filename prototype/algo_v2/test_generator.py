@@ -208,6 +208,32 @@ class Feedback(unittest.TestCase):
         gen.length_scale = 0.0
         self.assertEqual(gen._random_phase('pre'), [])
 
+    def test_retirement_after_repeated_known_group(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1, retire_after=2)
+        plan = gen.next_plan()
+        key = plan.sampled_actions()[0].key
+        group = (0, ('_x_',))
+        gen.record_known_group(g.Outcome('miter_counterexample_candidate', mismatch=group))
+        gen.record_outcome(plan, g.Outcome('miter_counterexample_candidate', mismatch=group))
+        self.assertNotIn(key, gen.policy.retired)
+        gen.record_outcome(plan, g.Outcome('miter_counterexample_candidate', mismatch=group))
+        self.assertIn(key, gen.policy.retired)
+        self.assertAlmostEqual(gen.policy.weight(key), gen.policy.retired_weight)
+
+    def test_saturation_stop_after_coverage_window(self):
+        gen = g.Generator(g.Features(), seed=1, saturation_stop=True,
+                          saturation_window=2, control_saturation_window=1)
+        while not gen.coverage_complete():
+            plan = gen.next_plan()
+            gen.record_outcome(plan, g.Outcome('simulation_pass'))
+        self.assertFalse(gen.should_stop())
+        group = (0, ('_x_',))
+        gen.record_known_group(g.Outcome('miter_counterexample_candidate', mismatch=group))
+        self.assertTrue(gen.controls_hit)
+        plan = gen.next_plan()
+        gen.record_outcome(plan, g.Outcome('simulation_pass'))
+        self.assertTrue(gen.should_stop())
+
 
 class Determinism(unittest.TestCase):
     def test_same_seed_same_plans(self):

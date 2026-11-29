@@ -1,6 +1,6 @@
 # Algorithm v2 prototype
 
-Status: iteration 3, review only.  
+Status: iteration 4, review only.  
 Branch: `design/algo-v2`.  
 The prototype is also wired into the experiment runner as
 `--sequence-mode skeleton-random-v2`; existing modes are unchanged.
@@ -183,6 +183,38 @@ crash         是否是 Vivado 段错误/异常终止
 序列相似度 0.90 仍保留为近似重复的兜底；主要去重已经改成**结果组**
 （cycle + wires），不再主要依赖动作序列相似度。
 
+### 6.2 饱和停止与因果退役（iteration 4）
+
+iteration 3 的烟测显示：a9 在 30 条里已经没有新组，却继续跑到 80；a8 的输入级组
+也会反复命中。iteration 4 增加三个预算控制：
+
+1. **饱和停止**
+   - 覆盖完成 + 至少一个已知组 + 连续若干条没有新组 → 停止该网表。
+   - 普通网表窗口 20 条；对照命中的输入级网表窗口 12 条。
+   - 覆盖计划不计入窗口，只统计覆盖完成后的随机计划。
+   - 停止时写 `variants/<run>/v2-stop.json`，试点调度器据此跳过已完成任务。
+
+2. **对照命中的输入级策略**
+   - `original` / `explicit-default` 命中的组通过 `record_known_group` 写入；
+   - 设置 `controls_hit=True`，该网表使用更短的停止窗口；
+   - 这样 a8 只需找到额外的 cycle-3 组，然后很快停止。
+
+3. **已知因果动作退役**
+   - 同一动作在已知组重复命中中出现 `retire_after=3` 次后，权重降到
+     `retired_weight=0.02`；
+   - 保留极小探索概率，不再关闭该动作；
+   - a9 的 `-carry_remap` 退役后，后续命中从 12 条降到 3 条。
+
+iteration 4 烟测（a9/a8，v2，最多 80 条）：
+
+| 案例 | 停止 | 命中 | known repeats | new groups | crashes |
+|---|---:|---:|---:|---:|---:|
+| a9 | 27（7 覆盖 + 20 随机） | 3 | 2 | 1 | 0 |
+| a8 | 19（7 覆盖 + 12 随机） | 10 | 9 | 1 | 0 |
+
+对比 iteration 2/3：a9 从 32/80、12/80 降到 3/27；a8 从 60/80、45/80 降到 10/19。
+唯一功能组没有增加，但已知重复占用的预算大幅下降。
+
 ## 7. 生成流程
 
 ```text
@@ -196,12 +228,14 @@ crash         是否是 Vivado 段错误/异常终止
         记录覆盖
         每条结果喂回 record_outcome
   4. 在线随机阶段:
+        每条前检查 should_stop（饱和 / 覆盖停止）
         采样扁正态长度（受 length_scale 影响）
-        加权采样三阶段动作（已有已知组惩罚）
+        加权采样三阶段动作（已有已知组惩罚、退役）
         采样布局/布线锚点
         插入 repair / reroute_cleanup
         相似度过滤
         跑完一条 → record_outcome → 再生成下一条
+        should_stop 为真 → 写 v2-stop.json，结束该网表
   5. 输出统计
 ```
 
@@ -213,7 +247,7 @@ crash         是否是 Vivado 段错误/异常终止
 prototype/algo_v2/
 ├── __init__.py
 ├── generator.py          # 独立原型，可运行、可测试
-├── test_generator.py     # 18 项离线测试
+├── test_generator.py     # 20 项离线测试
 ├── offline_validation.py # 与现有 generate_tcl 对接的离线验证
 ├── VALIDATION.md         # iteration 2 的 8 案例验证结果
 └── README.md             # 本文档
@@ -259,6 +293,8 @@ python3 prototype/algo_v2/test_generator.py -v
 - 覆盖宇宙包含 BRAM/DSP 等在当前网表上可能是空操作的参数；用户选择覆盖所有合法动作，因此这是有意保留的。
 - 覆盖经济性尚未改：仍然约 7 条覆盖计划，低价值锚点和空操作参数仍会出现在前几条。
 - 特征规则本身仍是静态的；iteration 3 通过结果反馈做衰减，但还没有“CARRY4 的 CI 非常量”这类结构条件。
+- 饱和停止可能错过很晚才出现的新组；20/12 条窗口是经验值，需要更多案例验证。
+- 因果退役按“动作在已知重复计划中的出现次数”统计，比较粗；a8 的输入级 Bug 会让 25 个动作一起退役，后续应收窄到高频因果动作或 must/feature 动作。
 - 序列相似度 0.90 仍作为近似重复的兜底；主要去重已改为结果组（cycle + wires）。
 - v2 统计里有 `crashes`，但试点汇总的 `implementation_errors` 仍包含崩溃；正式实验需要把 rare/crash 与功能 Bug 分开。
 - `fixed` 不改，因此 A/B 比较时应明确收益来自长度、覆盖、专业性还是算法结构。
@@ -276,3 +312,4 @@ python3 prototype/algo_v2/test_generator.py -v
 - **Iteration 1 (2026-11-28)**：独立生成器、覆盖、专业性、相似度、长度分布；12 项测试。
 - **Iteration 2 (2026-11-29)**：增加 `Plan.to_stages()`，与现有 `generate_tcl()` 对接；在 8 个 ladder 案例上生成 1024 条计划，0 个 Tcl 错误，覆盖全部合法动作和锚点参数，7 条计划完成覆盖。详见 [VALIDATION.md](VALIDATION.md)。
 - **Iteration 3 (2026-11-29)**：加入在线反馈、已知组惩罚、新组 boost、崩溃惩罚、长度自适应、对照组种子，以及断点续跑时的缓存结果回放；运行器支持 `--sequence-mode skeleton-random-v2`。18 项原型测试通过；在线/续跑烟测通过。
+- **Iteration 4 (2026-11-29)**：加入饱和停止、对照命中短窗口、已知因果动作退役；a9 在 27 条停止、命中降到 3；a8 在 19 条停止、命中降到 10。20 项原型测试通过。

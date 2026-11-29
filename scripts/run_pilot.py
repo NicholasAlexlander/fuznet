@@ -67,6 +67,13 @@ def result_count(case: Path, arm: str) -> int:
     return len(list(directory.glob('*/result.json'))) if directory.exists() else 0
 
 
+def task_complete(case: Path, arm: str, variants: int) -> bool:
+    output = case / 'variants' / arm
+    if arm == 'v2' and (output / 'v2-stop.json').exists():
+        return True
+    return result_count(case, arm) >= variants + 2
+
+
 def task_command(case: Path, arm: str, args) -> list[str]:
     return [
         sys.executable, str(ROOT / 'scripts/run_variants.py'), str(case),
@@ -106,6 +113,11 @@ def summarize(output: Path, cases: list[Path], args) -> None:
                 (info.get('stats', {}).get('similarity_rejections', 0) for info in v2_rows),
                 default=0,
             )
+            v2_stats = (v2_rows[-1].get('stats', {}) if v2_rows else {})
+            known_repeats = v2_stats.get('known_repeats', 0)
+            new_groups = v2_stats.get('new_groups', 0)
+            stop_path = case / 'variants' / arm / 'v2-stop.json'
+            stop = json.loads(stop_path.read_text()) if stop_path.exists() else None
             rows.append({
                 'case': case.name,
                 'arm': arm,
@@ -120,6 +132,9 @@ def summarize(output: Path, cases: list[Path], args) -> None:
                 'tool_minutes': round(seconds / 60, 1),
                 'coverage_at': coverage_at,
                 'similarity_rejections': similarity_rejections,
+                'known_repeats': known_repeats,
+                'new_groups': new_groups,
+                'stop': stop,
             })
 
     (output / 'summary.json').write_text(json.dumps(rows, indent=2, ensure_ascii=False) + '\n')
@@ -129,37 +144,41 @@ def summarize(output: Path, cases: list[Path], args) -> None:
         'Hits are reported from the miter/Verilator verification. They still need',
         'XSim replay before being counted as confirmed unique bugs.',
         '',
-        '| case | arm | variants | sim pass | miter hits | sim hits | impl errors | crashes | exports | tool min | coverage@ | sim reject |',
-        '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+        '| case | arm | variants | sim pass | miter hits | sim hits | impl errors | crashes | exports | tool min | coverage@ | sim reject | known rep | new groups | stop |',
+        '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|',
     ]
     for row in rows:
+        stop = row['stop']['reason'] if row['stop'] else '-'
         lines.append(
             f"| {row['case']} | {row['arm']} | {row['variants']} | "
             f"{row['statuses'].get('simulation_pass', 0)} | {row['miter_hits']} | "
             f"{row['simulation_hits']} | {row['implementation_errors']} | {row['crashes']} | "
             f"{row['distinct_exports']} | {row['tool_minutes']} | "
             f"{row['coverage_at'] if row['coverage_at'] is not None else '-'} | "
-            f"{row['similarity_rejections']} |"
+            f"{row['similarity_rejections']} | {row['known_repeats']} | {row['new_groups']} | {stop} |"
         )
     lines += ['', '## By arm', '',
-              '| arm | variants | sim pass | miter hits | sim hits | impl errors | crashes | tool min |',
-              '|---|---:|---:|---:|---:|---:|---:|---:|']
+              '| arm | variants | sim pass | miter hits | sim hits | impl errors | crashes | known rep | new groups | tool min |',
+              '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
     by_arm = {}
     for row in rows:
         arm = row['arm']
         entry = by_arm.setdefault(arm, {'variants': 0, 'sim': 0, 'miter': 0,
-                                        'sim_hits': 0, 'impl': 0, 'crashes': 0, 'minutes': 0.0})
+                                        'sim_hits': 0, 'impl': 0, 'crashes': 0,
+                                        'known': 0, 'new': 0, 'minutes': 0.0})
         entry['variants'] += row['variants']
         entry['sim'] += row['statuses'].get('simulation_pass', 0)
         entry['miter'] += row['miter_hits']
         entry['sim_hits'] += row['simulation_hits']
         entry['impl'] += row['implementation_errors']
         entry['crashes'] += row['crashes']
+        entry['known'] += row['known_repeats']
+        entry['new'] += row['new_groups']
         entry['minutes'] += row['tool_minutes']
     for arm, entry in by_arm.items():
         lines.append(f"| {arm} | {entry['variants']} | {entry['sim']} | {entry['miter']} | "
                      f"{entry['sim_hits']} | {entry['impl']} | {entry['crashes']} | "
-                     f"{entry['minutes']:.1f} |")
+                     f"{entry['known']} | {entry['new']} | {entry['minutes']:.1f} |")
     (output / 'PILOT-SUMMARY.md').write_text('\n'.join(lines) + '\n')
     print(f'wrote {output / "summary.json"} and {output / "PILOT-SUMMARY.md"}', flush=True)
 
@@ -206,7 +225,7 @@ def main() -> int:
             raise SystemExit(f'{output}: another pilot is running')
         cases = prepare_cases(args.source_cases, output, args.cases)
         tasks = [(case, arm) for case in cases for arm in args.arms
-                 if result_count(case, arm) < args.variants + 2]
+                 if not task_complete(case, arm, args.variants)]
         print(f'cases={len(cases)} arms={len(args.arms)} tasks={len(tasks)} '
               f'jobs={args.jobs} threads={args.threads} variants={args.variants}', flush=True)
         for case, arm in tasks:

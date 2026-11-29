@@ -323,11 +323,18 @@ class FeaturePolicy:
                 self.weights[key] = max(self.weights.get(key, 1.0), weight)
         self.penalty: dict[str, float] = {}
         self.boost: dict[str, float] = {}
+        self.retired: set[str] = set()
+        self.retired_weight = 0.02
 
     def weight(self, key: str) -> float:
+        if key in self.retired:
+            return self.retired_weight
         base = FEATURE_WEIGHT if key in self.must else self.weights.get(key, 1.0)
         value = base * self.penalty.get(key, 1.0) * self.boost.get(key, 1.0)
         return max(0.05, min(5.0, value))
+
+    def retire(self, keys: Iterable[str]) -> None:
+        self.retired.update(keys)
 
     def penalize(self, keys: Iterable[str], factor: float = 0.5) -> None:
         for key in keys:
@@ -408,7 +415,11 @@ class Generator:
     def __init__(self, features: Features | None = None, *, seed: int = 0,
                  coverage_stop: bool = False,
                  similarity_threshold: float = SIMILARITY_THRESHOLD,
-                 similarity_retries: int = SIMILARITY_RETRIES):
+                 similarity_retries: int = SIMILARITY_RETRIES,
+                 saturation_stop: bool = True,
+                 saturation_window: int = 20,
+                 control_saturation_window: int = 12,
+                 retire_after: int = 3):
         self.rng = random.Random(seed)
         self.pools = build_pools()
         self.coverage = CoverageTracker(self.pools, PLACE_ANCHOR_KEYS | ROUTE_ANCHOR_KEYS)
@@ -417,6 +428,14 @@ class Generator:
         self.coverage_stop = coverage_stop
         self.similarity_threshold = similarity_threshold
         self.similarity_retries = similarity_retries
+        self.saturation_stop = saturation_stop
+        self.saturation_window = saturation_window
+        self.control_saturation_window = control_saturation_window
+        self.retire_after = retire_after
+        self.controls_hit = False
+        self.plans_since_new_group = 0
+        self.known_action_counts: Counter[str] = Counter()
+        self.last_plan_was_coverage = False
         self.archive: list[Plan] = []
         self.known_groups: set[tuple[int, tuple[str, ...]]] = set()
         self.known_exports: set[str] = set()
@@ -430,13 +449,17 @@ class Generator:
             'new_groups': 0,
             'crashes': 0,
             'passes': 0,
+            'control_groups': 0,
+            'retired_actions': 0,
         })
         self.last_similarity = 0.0
 
     # -- public API --------------------------------------------------------
 
     def next_plan(self) -> Plan:
-        if not self.coverage.complete():
+        coverage_phase = not self.coverage.complete()
+        self.last_plan_was_coverage = coverage_phase
+        if coverage_phase:
             plan = self._coverage_plan()
             self.coverage.record(plan)
             self.archive.append(plan)
@@ -451,7 +474,10 @@ class Generator:
     def record_known_group(self, outcome: Outcome) -> None:
         """Seed known groups from controls; no action penalty because there is no v2 plan."""
         if outcome.mismatch is not None:
+            if outcome.mismatch not in self.known_groups:
+                self.stats['control_groups'] += 1
             self.known_groups.add(outcome.mismatch)
+            self.controls_hit = True
         if outcome.export_hash is not None:
             self.known_exports.add(outcome.export_hash)
 
@@ -460,19 +486,31 @@ class Generator:
         keys = self._plan_keys(plan)
         if outcome.crash:
             self.stats['crashes'] += 1
+            if not self.last_plan_was_coverage:
+                self.plans_since_new_group += 1
             self.policy.penalize(keys, 0.5)
             self.length_scale = max(0.7, self.length_scale - 0.1)
             return
         if outcome.mismatch is None:
             self.stats['passes'] += 1
+            if not self.last_plan_was_coverage:
+                self.plans_since_new_group += 1
             return
         if outcome.mismatch in self.known_groups:
             self.stats['known_repeats'] += 1
+            if not self.last_plan_was_coverage:
+                self.plans_since_new_group += 1
             self.policy.penalize(keys, 0.5)
             self.length_scale = max(0.7, self.length_scale - 0.05)
+            for action in plan.sampled_actions():
+                self.known_action_counts[action.key] += 1
+                if self.known_action_counts[action.key] >= self.retire_after:
+                    self.policy.retire([action.key])
+            self.stats['retired_actions'] = len(self.policy.retired)
         else:
             self.known_groups.add(outcome.mismatch)
             self.stats['new_groups'] += 1
+            self.plans_since_new_group = 0
             self.policy.boost_keys(keys, 1.5)
             self.length_scale = min(1.25, self.length_scale + 0.1)
         if outcome.export_hash is not None:
@@ -488,7 +526,13 @@ class Generator:
         return len(self.coverage.remaining())
 
     def should_stop(self) -> bool:
-        return self.coverage_stop and self.coverage.complete()
+        if self.coverage_stop and self.coverage.complete():
+            return True
+        if not self.saturation_stop or not self.coverage.complete() or not self.known_groups:
+            return False
+        window = (self.control_saturation_window if self.controls_hit
+                  else self.saturation_window)
+        return self.plans_since_new_group >= window
 
     # -- coverage phase ----------------------------------------------------
 

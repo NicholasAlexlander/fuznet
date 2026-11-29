@@ -638,6 +638,8 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
     elif v2_generator is not None:
         def v2_variants():
             for number in range(1, args.variants + 1):
+                if v2_generator.should_stop():
+                    break
                 plan = v2_generator.next_plan()
                 name = f'variant-{number:03d}'
                 v2_plans[name] = plan
@@ -648,6 +650,9 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
                     'stats': dict(v2_generator.stats),
                     'known_groups': len(v2_generator.known_groups),
                     'length_scale': v2_generator.length_scale,
+                    'controls_hit': v2_generator.controls_hit,
+                    'plans_since_new_group': v2_generator.plans_since_new_group,
+                    'retired_actions': sorted(v2_generator.policy.retired),
                     'pre_actions': len(plan.pre),
                     'mid_actions': len(plan.mid),
                     'post_sampled_actions': sum(not action.key.startswith('automatic:')
@@ -769,6 +774,9 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
                 v2_info[name].update({
                     'known_groups': len(v2_generator.known_groups),
                     'length_scale': v2_generator.length_scale,
+                    'controls_hit': v2_generator.controls_hit,
+                    'plans_since_new_group': v2_generator.plans_since_new_group,
+                    'retired_actions': sorted(v2_generator.policy.retired),
                     'stats': dict(v2_generator.stats),
                 })
                 result['v2'] = v2_info[name]
@@ -786,6 +794,20 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
                                    'distinct_functional_exports': len({r['export_hash'] for r in group if r.get('export_hash')}),
                                    'tool_seconds': sum(r['vivado']['seconds'] + r.get('verification', {}).get('execution', {}).get('seconds', 0) for r in group)}
             write_json(output / f'checkpoint-{count}.json', checkpoint)
+    if v2_generator is not None and v2_generator.should_stop():
+        reason = ('coverage'
+                  if v2_generator.coverage_stop and v2_generator.coverage.complete()
+                  else 'saturation')
+        write_json(output / 'v2-stop.json', {
+            'reason': reason,
+            'variants': len(v2_plans),
+            'coverage_complete': v2_generator.coverage_complete(),
+            'controls_hit': v2_generator.controls_hit,
+            'known_groups': len(v2_generator.known_groups),
+            'plans_since_new_group': v2_generator.plans_since_new_group,
+            'retired_actions': sorted(v2_generator.policy.retired),
+            'stats': dict(v2_generator.stats),
+        })
     save_summary(output, rows)
     return rows
 
