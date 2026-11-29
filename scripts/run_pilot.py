@@ -108,7 +108,9 @@ def summarize(output: Path, cases: list[Path], args) -> None:
                           for row in variants)
             v2_rows = [row.get('v2') for row in variants if row.get('v2')]
             coverage_at = next((index + 1 for index, info in enumerate(v2_rows)
-                                if info.get('coverage_complete')), None)
+                                if info.get('priority_complete')), None)
+            full_coverage_at = next((index + 1 for index, info in enumerate(v2_rows)
+                                     if info.get('coverage_complete')), None)
             similarity_rejections = max(
                 (info.get('stats', {}).get('similarity_rejections', 0) for info in v2_rows),
                 default=0,
@@ -131,6 +133,7 @@ def summarize(output: Path, cases: list[Path], args) -> None:
                 'distinct_exports': len(exports),
                 'tool_minutes': round(seconds / 60, 1),
                 'coverage_at': coverage_at,
+                'full_coverage_at': full_coverage_at,
                 'similarity_rejections': similarity_rejections,
                 'known_repeats': known_repeats,
                 'new_groups': new_groups,
@@ -144,8 +147,8 @@ def summarize(output: Path, cases: list[Path], args) -> None:
         'Hits are reported from the miter/Verilator verification. They still need',
         'XSim replay before being counted as confirmed unique bugs.',
         '',
-        '| case | arm | variants | sim pass | miter hits | sim hits | impl errors | crashes | exports | tool min | coverage@ | sim reject | known rep | new groups | stop |',
-        '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|',
+        '| case | arm | variants | sim pass | miter hits | sim hits | impl errors | crashes | exports | tool min | coverage@ | full cov@ | sim reject | known rep | new groups | stop |',
+        '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|',
     ]
     for row in rows:
         stop = row['stop']['reason'] if row['stop'] else '-'
@@ -155,6 +158,7 @@ def summarize(output: Path, cases: list[Path], args) -> None:
             f"{row['simulation_hits']} | {row['implementation_errors']} | {row['crashes']} | "
             f"{row['distinct_exports']} | {row['tool_minutes']} | "
             f"{row['coverage_at'] if row['coverage_at'] is not None else '-'} | "
+            f"{row['full_coverage_at'] if row['full_coverage_at'] is not None else '-'} | "
             f"{row['similarity_rejections']} | {row['known_repeats']} | {row['new_groups']} | {stop} |"
         )
     lines += ['', '## By arm', '',

@@ -1,6 +1,6 @@
 # Algorithm v2 prototype
 
-Status: iteration 4, review only.  
+Status: iteration 5, review only.  
 Branch: `design/algo-v2`.  
 The prototype is also wired into the experiment runner as
 `--sequence-mode skeleton-random-v2`; existing modes are unchanged.
@@ -215,6 +215,44 @@ iteration 4 烟测（a9/a8，v2，最多 80 条）：
 对比 iteration 2/3：a9 从 32/80、12/80 降到 3/27；a8 从 60/80、45/80 降到 10/19。
 唯一功能组没有增加，但已知重复占用的预算大幅下降。
 
+### 6.3 特征 × 参数覆盖（iteration 5）
+
+iteration 4 的结果和单参数复现说明：功能 Bug 主要来自参数本身。因此覆盖从
+“每个网表把所有合法动作跑一遍”改为两层：
+
+1. **优先覆盖：特征 × 参数**
+   - 只把当前网表特征相关、或本身是通用改写的参数放进 priority 集合；
+   - 例如 CARRY4 → `-carry_remap`，MUXF → `-muxf_remap`，SRL →
+     `-shift_register_opt` / `-srl_remap_modes`，DSP → `-dsp_register_opt`，
+     BRAM → `-bram_*` / `-memory_opt`，寄存器 → `-control_set_merge` /
+     `-merge_equivalent_drivers` / `-resynth_seq_area`，LUT →
+     `-remap` / `-aggressive_remap` / `-resynth_*`；
+   - `-retarget`、`-propconst`、`-sweep`、通用物理优化和布线动作也属于优先层；
+   - 优先层通常 1–2 条计划完成。
+
+2. **全覆盖：所有合法动作 + 锚点**
+   - 只在优先层完成后、且当前网表**还没有已知组**时执行；
+   - 一旦对照或变体已经产生已知组，就跳过这个低价值全覆盖，直接进入随机/饱和；
+   - 这样无命中网表仍然满足“所有合法动作覆盖”，已知饱和网表不再把预算花在
+     空操作和锚点上。
+
+饱和停止的条件也从“全覆盖完成”改为“优先覆盖完成 + 已知组 + 窗口”。summary 同时
+报告 `coverage@`（优先覆盖完成位置）和 `full cov@`（全覆盖完成位置）。
+
+iteration 5 烟测（a9/a8，v2，最多 80 条）：
+
+| 案例 | 停止 | priority@ | full@ | 命中 | known rep | new groups | crashes | impl errors |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| a9 | 23 | 3 | - | 4 | 3 | 1 | 0 | 0 |
+| a8 | 24 | 3 | - | 9 | 8 | 1 | 0 | 1 |
+
+- 优先覆盖 3 条完成；已知输入跳过了剩余 17/22 项全覆盖。
+- a9 比 iteration 4 更早停（27 → 23），a8 略晚（19 → 24），因为 cycle-3 新组出现得更晚。
+- 原始命中没有明显增加，唯一功能组没有变化。
+- a8 的 1 条实现失败是 variant-021：布线后 `phys_opt_design -critical_cell_opt` 留下
+  incomplete/erroneous routing，下一条 `-routing_opt` 前的检查中止。它不是崩溃、也不是
+  功能差异，是状态依赖的实现失败；当前 repair 规则只覆盖布线后的 `opt_design`。
+
 ## 7. 生成流程
 
 ```text
@@ -223,8 +261,9 @@ iteration 4 烟测（a9/a8，v2，最多 80 条）：
   2. 先跑 original / explicit-default 对照
      命中的 cycle + wires 记为 known_groups
   3. 覆盖阶段:
-        生成覆盖计划
-        优先未覆盖动作 / 必选参数
+        优先覆盖：特征相关参数 + 必选参数 + 通用改写参数
+        如果没有已知组：再执行所有合法动作 + 锚点的全覆盖
+        如果已经有已知组：跳过全覆盖，直接进入随机阶段
         记录覆盖
         每条结果喂回 record_outcome
   4. 在线随机阶段:
@@ -247,7 +286,7 @@ iteration 4 烟测（a9/a8，v2，最多 80 条）：
 prototype/algo_v2/
 ├── __init__.py
 ├── generator.py          # 独立原型，可运行、可测试
-├── test_generator.py     # 20 项离线测试
+├── test_generator.py     # 23 项离线测试
 ├── offline_validation.py # 与现有 generate_tcl 对接的离线验证
 ├── VALIDATION.md         # iteration 2 的 8 案例验证结果
 └── README.md             # 本文档
@@ -289,9 +328,13 @@ python3 prototype/algo_v2/test_generator.py -v
 
 ## 10. 限制与风险
 
-- 锚点覆盖按参数项，不覆盖所有合法组合；例如 `-clock_vtree_type` 与 `-no_psip` 的组合不在覆盖表里。
-- 覆盖宇宙包含 BRAM/DSP 等在当前网表上可能是空操作的参数；用户选择覆盖所有合法动作，因此这是有意保留的。
-- 覆盖经济性尚未改：仍然约 7 条覆盖计划，低价值锚点和空操作参数仍会出现在前几条。
+- 优先层按当前网表的特征计算；跨网表的“特征×参数矩阵”还没有单独的汇总/去重，目前靠不同案例准备来覆盖。
+- 已知组网表会跳过低价值全覆盖；无命中网表仍执行全覆盖。因此“所有合法动作覆盖”在饱和网表上不保证。
+- 锚点/空操作参数仍属于全覆盖层，但不再占用优先层的 1–2 条计划。
+- 优先层实际用了 3 条而不是 1–2 条；priority 集合的大小仍受三阶段上限约束。
+- 布线后的 `phys_opt_design` 也可能留下布线错误（iteration 5 a8 variant-021）；当前
+  repair 规则只覆盖布线后的 `opt_design`，还没有覆盖 `phys_opt_design` 后的补线。
+- 锚点覆盖仍按参数项，不覆盖所有合法组合；例如 `-clock_vtree_type` 与 `-no_psip` 的组合不在覆盖表里。
 - 特征规则本身仍是静态的；iteration 3 通过结果反馈做衰减，但还没有“CARRY4 的 CI 非常量”这类结构条件。
 - 饱和停止可能错过很晚才出现的新组；20/12 条窗口是经验值，需要更多案例验证。
 - 因果退役按“动作在已知重复计划中的出现次数”统计，比较粗；a8 的输入级 Bug 会让 25 个动作一起退役，后续应收窄到高频因果动作或 must/feature 动作。
@@ -313,3 +356,4 @@ python3 prototype/algo_v2/test_generator.py -v
 - **Iteration 2 (2026-11-29)**：增加 `Plan.to_stages()`，与现有 `generate_tcl()` 对接；在 8 个 ladder 案例上生成 1024 条计划，0 个 Tcl 错误，覆盖全部合法动作和锚点参数，7 条计划完成覆盖。详见 [VALIDATION.md](VALIDATION.md)。
 - **Iteration 3 (2026-11-29)**：加入在线反馈、已知组惩罚、新组 boost、崩溃惩罚、长度自适应、对照组种子，以及断点续跑时的缓存结果回放；运行器支持 `--sequence-mode skeleton-random-v2`。18 项原型测试通过；在线/续跑烟测通过。
 - **Iteration 4 (2026-11-29)**：加入饱和停止、对照命中短窗口、已知因果动作退役；a9 在 27 条停止、命中降到 3；a8 在 19 条停止、命中降到 10。20 项原型测试通过。
+- **Iteration 5 (2026-11-29)**：覆盖改成“特征 × 参数优先”；优先层 1–2 条完成；已知组网表跳过全覆盖；饱和停止改用优先覆盖条件。23 项原型测试通过。

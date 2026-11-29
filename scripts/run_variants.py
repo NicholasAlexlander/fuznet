@@ -646,6 +646,8 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
                 v2_info[name] = {
                     'coverage_complete': v2_generator.coverage_complete(),
                     'coverage_remaining': v2_generator.coverage_remaining(),
+                    'priority_complete': v2_generator.priority_coverage_complete(),
+                    'priority_remaining': v2_generator.priority_coverage_remaining(),
                     'last_similarity': v2_generator.last_similarity,
                     'stats': dict(v2_generator.stats),
                     'known_groups': len(v2_generator.known_groups),
@@ -772,6 +774,10 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
                 v2_generator.record_known_group(outcome)
             if name in v2_info:
                 v2_info[name].update({
+                    'coverage_complete': v2_generator.coverage_complete(),
+                    'coverage_remaining': v2_generator.coverage_remaining(),
+                    'priority_complete': v2_generator.priority_coverage_complete(),
+                    'priority_remaining': v2_generator.priority_coverage_remaining(),
                     'known_groups': len(v2_generator.known_groups),
                     'length_scale': v2_generator.length_scale,
                     'controls_hit': v2_generator.controls_hit,
@@ -801,6 +807,10 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
         write_json(output / 'v2-stop.json', {
             'reason': reason,
             'variants': len(v2_plans),
+            'priority_complete': v2_generator.priority_coverage_complete(),
+            'priority_remaining': v2_generator.priority_coverage_remaining(),
+            'full_coverage_complete': v2_generator.coverage_complete(),
+            'full_remaining': v2_generator.coverage_remaining(),
             'coverage_complete': v2_generator.coverage_complete(),
             'controls_hit': v2_generator.controls_hit,
             'known_groups': len(v2_generator.known_groups),

@@ -61,6 +61,41 @@ class Coverage(unittest.TestCase):
                     'mid:phys_opt_design -bram_enable_opt'):
             self.assertGreater(gen.coverage.counts[key], 0, key)
 
+    def test_priority_keys_follow_features(self):
+        carry = g.Generator(g.Features(has_carry=True), seed=1)
+        self.assertIn('pre:opt_design -carry_remap', carry.coverage.priority_keys)
+        no_carry = g.Generator(g.Features(has_carry=False, has_bram=False), seed=1)
+        self.assertNotIn('pre:opt_design -carry_remap', no_carry.coverage.priority_keys)
+        self.assertNotIn('pre:opt_design -bram_power_opt', no_carry.coverage.priority_keys)
+        bram = g.Generator(g.Features(has_bram=True), seed=1)
+        self.assertIn('pre:opt_design -bram_power_opt', bram.coverage.priority_keys)
+        self.assertIn('mid:phys_opt_design -bram_register_opt', bram.coverage.priority_keys)
+
+    def test_priority_coverage_skips_full_after_known_group(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1)
+        gen.record_known_group(g.Outcome('miter_counterexample_candidate',
+                                         mismatch=(0, ('_x_',))))
+        for _ in range(15):
+            if gen.priority_coverage_complete():
+                break
+            plan = gen.next_plan()
+            gen.record_outcome(plan, g.Outcome('simulation_pass'))
+        self.assertTrue(gen.priority_coverage_complete())
+        self.assertFalse(gen.coverage_complete())
+        # Once priority coverage is done, known inputs skip the low-value full sweep.
+        plan = gen.next_plan()
+        self.assertFalse(gen.last_plan_was_coverage)
+
+    def test_full_coverage_without_known_groups(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1)
+        for _ in range(20):
+            if gen.coverage_complete():
+                break
+            plan = gen.next_plan()
+            gen.record_outcome(plan, g.Outcome('simulation_pass'))
+        self.assertTrue(gen.priority_coverage_complete())
+        self.assertTrue(gen.coverage_complete())
+
     def test_coverage_stop_is_opt_in(self):
         gen = g.Generator(g.Features(has_carry=True), seed=3)
         while not gen.coverage_complete():
