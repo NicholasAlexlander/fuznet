@@ -21,6 +21,7 @@ import argparse
 import json
 import math
 import random
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -167,6 +168,8 @@ class Outcome:
     mismatch: tuple[int, tuple[str, ...]] | None = None
     export_hash: str | None = None
     crash: bool = False
+    failure_kind: str | None = None
+    root_cause: str | None = None
 
 
 def _logic_action(phase: str, option: str) -> Action:
@@ -263,18 +266,29 @@ class Features:
     has_dsp: bool = False
     has_bram: bool = False
     has_bufg: bool = False
+    has_carry_ci: bool | None = None
+    has_carry_observable: bool | None = None
     lut_count: int = 0
     reg_count: int = 0
     max_fanout: int = 0
 
 
-def features_from_case(data: dict) -> Features:
-    counts = data.get('primitive_counts') or {}
-    features = data.get('features') or {}
-
+def _features_from_counts(counts, feature_counts: dict | None = None,
+                          max_fanout: int = 0,
+                          has_carry_ci: bool | None = None,
+                          has_carry_observable: bool | None = None) -> Features:
     def has_prefix(prefix: str) -> bool:
         return any(str(name).startswith(prefix) for name in counts)
 
+    lut_count = sum(count for name, count in counts.items()
+                    if str(name).startswith('LUT'))
+    reg_count = sum(count for name, count in counts.items()
+                    if str(name).startswith(('FD', 'LD')))
+    feature_counts = feature_counts or {}
+    if not lut_count:
+        lut_count = int(feature_counts.get('lut', 0) or 0)
+    if not reg_count:
+        reg_count = int(feature_counts.get('registers', 0) or 0)
     return Features(
         has_carry=int(counts.get('CARRY4', 0)) > 0,
         has_muxf=has_prefix('MUXF'),
@@ -282,10 +296,56 @@ def features_from_case(data: dict) -> Features:
         has_dsp=int(counts.get('DSP48E1', 0)) > 0,
         has_bram=has_prefix('RAMB'),
         has_bufg=has_prefix('BUFG'),
-        lut_count=int(features.get('lut', 0) or 0),
-        reg_count=int(features.get('registers', 0) or 0),
-        max_fanout=int(data.get('max_fanout', 0) or 0),
+        has_carry_ci=has_carry_ci,
+        has_carry_observable=has_carry_observable,
+        lut_count=lut_count,
+        reg_count=reg_count,
+        max_fanout=max_fanout,
     )
+
+
+def features_from_netlist(path: Path) -> Features:
+    """Derive features, CARRY4 CI connectivity, observability and max fanout."""
+    data = json.loads(Path(path).read_text())
+    modules = (data.get('new', data) or {}).get('modules') or []
+    counts = Counter(module.get('name') for module in modules)
+    constants: set[int] = set()
+    occurrences: Counter[int] = Counter()
+    for module in modules:
+        for port in (module.get('ports') or {}).values():
+            nets = port.get('net_ids') or []
+            occurrences.update(nets)
+            if module.get('name') in ('VCC', 'GND'):
+                constants.update(nets)
+    max_fanout = max((count - 1 for count in occurrences.values()), default=0)
+    carry_seen = False
+    has_ci = False
+    observable = False
+    for module in modules:
+        if module.get('name') != 'CARRY4':
+            continue
+        carry_seen = True
+        ports = module.get('ports') or {}
+        if any(net not in constants for net in (ports.get('CI') or {}).get('net_ids', [])):
+            has_ci = True
+        for name in ('CO', 'O'):
+            for net in (ports.get(name) or {}).get('net_ids', []):
+                if occurrences[net] > 1:
+                    observable = True
+    return _features_from_counts(
+        counts, max_fanout=max_fanout,
+        has_carry_ci=has_ci if carry_seen else None,
+        has_carry_observable=observable if carry_seen else None,
+    )
+
+
+def features_from_case(data: dict, netlist_json: Path | None = None) -> Features:
+    if netlist_json is not None and Path(netlist_json).is_file():
+        return features_from_netlist(netlist_json)
+    counts = data.get('primitive_counts') or {}
+    return _features_from_counts(
+        counts, data.get('features') or {},
+        max_fanout=int(data.get('max_fanout', 0) or 0))
 
 
 GENERIC_PRIORITY_OPTIONS = {
@@ -293,7 +353,7 @@ GENERIC_PRIORITY_OPTIONS = {
     '-placement_opt', '-restruct_opt', '-critical_cell_opt',
     '-critical_pin_opt', '-routing_opt', '-clock_opt',
     '-hold_fix', '-aggressive_hold_fix', '-insert_negative_edge_ffs',
-    '-retime', '-fanout_opt', '-post_place_opt',
+    '-retime', '-post_place_opt',
     '-no_psir', '-no_timing_driven', '-tns_cleanup', '-preserve',
 }
 
@@ -313,6 +373,16 @@ def _action_option(key: str) -> str | None:
     return None
 
 
+def carry_relevant(features: Features) -> bool:
+    if not features.has_carry:
+        return False
+    if features.has_carry_ci is False:
+        return False
+    if features.has_carry_observable is False:
+        return False
+    return True
+
+
 def is_priority_action(key: str, features: Features) -> bool:
     """Whether this action can act on a feature present in the netlist."""
     option = _action_option(key)
@@ -322,10 +392,10 @@ def is_priority_action(key: str, features: Features) -> bool:
         return True
     if option.startswith('-srl_remap_modes'):
         return features.has_srl
-    if option.startswith('-hier_fanout_limit'):
+    if option.startswith('-hier_fanout_limit') or option == '-fanout_opt':
         return features.max_fanout >= 512
     if option in ('-carry_remap',):
-        return features.has_carry
+        return carry_relevant(features)
     if option in ('-muxf_remap',):
         return features.has_muxf
     if option in ('-shift_register_opt',):
@@ -355,8 +425,49 @@ def is_priority_action(key: str, features: Features) -> bool:
     return False
 
 
+def is_generic_action(key: str) -> bool:
+    option = _action_option(key)
+    return option in GENERIC_PRIORITY_OPTIONS or option in ('all', 'none')
+
+
+def is_feature_action(key: str, features: Features) -> bool:
+    return is_priority_action(key, features) and not is_generic_action(key)
+
+
+def action_feature_tags(key: str) -> set[str]:
+    option = _action_option(key)
+    if option is None:
+        return set()
+    if is_generic_action(key):
+        return {'generic'}
+    tags: set[str] = set()
+    if option == '-carry_remap':
+        tags.add('carry')
+    elif option == '-muxf_remap':
+        tags.add('muxf')
+    elif option == '-shift_register_opt' or option.startswith('-srl_remap_modes'):
+        tags.add('srl')
+    elif option == '-dsp_register_opt':
+        tags.add('dsp')
+    elif option in ('-bram_power_opt', '-bram_register_opt', '-bram_enable_opt',
+                    '-memory_opt'):
+        tags.add('bram')
+    elif option == '-bufg_opt':
+        tags.add('bufg')
+    elif option in ('-remap', '-aggressive_remap', '-resynth_remap', '-resynth_area'):
+        tags.add('lut')
+    elif option in ('-resynth_seq_area', '-control_set_merge',
+                    '-merge_equivalent_drivers'):
+        tags.add('reg')
+    elif option in ('-fanout_opt',) or option.startswith('-hier_fanout_limit'):
+        tags.add('fanout')
+    elif option in ('reg', 'srl', 'bram', 'reg srl'):
+        tags.update(option.split())
+    return tags
+
+
 MUST_RULES = (
-    (lambda f: f.has_carry, 'pre:opt_design -carry_remap'),
+    (carry_relevant, 'pre:opt_design -carry_remap'),
     (lambda f: f.has_muxf, 'pre:opt_design -muxf_remap'),
     (lambda f: f.has_srl, 'pre:opt_design -shift_register_opt'),
     (lambda f: f.has_srl, 'pre:opt_design -srl_remap_modes {{max_depth_srl_to_ffs 4}}'),
@@ -461,11 +572,15 @@ class CoverageTracker:
         self.keys: set[str] = set(anchor_keys)
         for pool in pools.values():
             self.keys.update(action.key for action in pool)
+        self.tier0_keys: set[str] = set()
+        self.tier1_keys: set[str] = set()
         self.priority_keys: set[str] = set()
         self.counts: Counter[str] = Counter()
 
-    def set_priority(self, keys: Iterable[str]) -> None:
-        self.priority_keys = set(keys) & self.keys
+    def set_priority(self, tier0: Iterable[str], tier1: Iterable[str]) -> None:
+        self.tier0_keys = set(tier0) & self.keys
+        self.tier1_keys = set(tier1) & self.keys
+        self.priority_keys = self.tier0_keys | self.tier1_keys
 
     def record(self, plan: Plan) -> None:
         for action in plan.sampled_actions():
@@ -476,11 +591,23 @@ class CoverageTracker:
     def remaining(self) -> list[str]:
         return sorted(key for key in self.keys if self.counts[key] == 0)
 
+    def tier0_remaining(self) -> list[str]:
+        return sorted(key for key in self.tier0_keys if self.counts[key] == 0)
+
+    def tier1_remaining(self) -> list[str]:
+        return sorted(key for key in self.tier1_keys if self.counts[key] == 0)
+
     def priority_remaining(self) -> list[str]:
         return sorted(key for key in self.priority_keys if self.counts[key] == 0)
 
     def complete(self) -> bool:
         return all(self.counts[key] > 0 for key in self.keys)
+
+    def tier0_complete(self) -> bool:
+        return all(self.counts[key] > 0 for key in self.tier0_keys)
+
+    def tier1_complete(self) -> bool:
+        return all(self.counts[key] > 0 for key in self.tier1_keys)
 
     def priority_complete(self) -> bool:
         return all(self.counts[key] > 0 for key in self.priority_keys)
@@ -504,10 +631,12 @@ class Generator:
         self.coverage = CoverageTracker(self.pools, PLACE_ANCHOR_KEYS | ROUTE_ANCHOR_KEYS)
         self.policy = FeaturePolicy(features or Features())
         self.policy.must &= self.coverage.keys
-        priority = {action.key for pool in self.pools.values() for action in pool
-                    if is_priority_action(action.key, self.policy.features)}
-        priority |= self.policy.must
-        self.coverage.set_priority(priority)
+        tier0 = {action.key for pool in self.pools.values() for action in pool
+                 if is_feature_action(action.key, self.policy.features)}
+        tier0 |= self.policy.must
+        tier1 = {action.key for pool in self.pools.values() for action in pool
+                 if action.key not in tier0 and is_priority_action(action.key, self.policy.features)}
+        self.coverage.set_priority(tier0, tier1)
         self.coverage_stop = coverage_stop
         self.similarity_threshold = similarity_threshold
         self.similarity_retries = similarity_retries
@@ -518,9 +647,13 @@ class Generator:
         self.controls_hit = False
         self.plans_since_new_group = 0
         self.known_action_counts: Counter[str] = Counter()
+        self.retire_per_group: Counter[tuple] = Counter()
+        self.retire_per_group_limit = 5
         self.last_plan_was_coverage = False
         self.archive: list[Plan] = []
         self.known_groups: set[tuple[int, tuple[str, ...]]] = set()
+        self.known_root_causes: set[str] = set()
+        self.root_causes: dict[tuple[int, tuple[str, ...]], str] = {}
         self.known_exports: set[str] = set()
         self.length_scale = 1.0
         self.stats: Counter[str] = Counter({
@@ -529,8 +662,11 @@ class Generator:
             'similarity_rejections': 0,
             'accepted_least_similar': 0,
             'known_repeats': 0,
+            'known_root_repeats': 0,
             'new_groups': 0,
             'crashes': 0,
+            'routing_failures': 0,
+            'timeouts': 0,
             'passes': 0,
             'control_groups': 0,
             'retired_actions': 0,
@@ -540,18 +676,24 @@ class Generator:
     # -- public API --------------------------------------------------------
 
     def next_plan(self) -> Plan:
-        priority_phase = not self.coverage.priority_complete()
-        full_phase = (not priority_phase and not self.coverage.complete()
-                      and not self.known_groups)
-        coverage_phase = priority_phase or full_phase
+        tier0_phase = not self.coverage.tier0_complete()
+        tier1_phase = not tier0_phase and not self.coverage.tier1_complete()
+        full_phase = (not tier0_phase and not tier1_phase
+                      and not self.coverage.complete() and not self.known_groups)
+        coverage_phase = tier0_phase or tier1_phase or full_phase
         self.last_plan_was_coverage = coverage_phase
-        if priority_phase:
-            plan = self._coverage_plan(priority_only=True)
+        if tier0_phase:
+            plan = self._coverage_plan(self.coverage.tier0_keys)
+            self.coverage.record(plan)
+            self.archive.append(plan)
+            self.stats['coverage_plans'] += 1
+        elif tier1_phase:
+            plan = self._coverage_plan(self.coverage.tier1_keys)
             self.coverage.record(plan)
             self.archive.append(plan)
             self.stats['coverage_plans'] += 1
         elif full_phase:
-            plan = self._coverage_plan(priority_only=False)
+            plan = self._coverage_plan(None)
             self.coverage.record(plan)
             self.archive.append(plan)
             self.stats['coverage_plans'] += 1
@@ -575,7 +717,20 @@ class Generator:
     def record_outcome(self, plan: Plan, outcome: Outcome) -> None:
         """Update weights after one verification result."""
         keys = self._plan_keys(plan)
-        if outcome.crash:
+        if outcome.failure_kind == 'routing_incomplete':
+            self.stats['routing_failures'] += 1
+            if not self.last_plan_was_coverage:
+                self.plans_since_new_group += 1
+            # State failure: repair/retry should handle it; do not retire parameters.
+            self.length_scale = max(0.7, self.length_scale - 0.03)
+            return
+        if outcome.failure_kind == 'timeout':
+            self.stats['timeouts'] += 1
+            if not self.last_plan_was_coverage:
+                self.plans_since_new_group += 1
+            self.length_scale = max(0.7, self.length_scale - 0.05)
+            return
+        if outcome.crash or outcome.failure_kind == 'tool_crash':
             self.stats['crashes'] += 1
             if not self.last_plan_was_coverage:
                 self.plans_since_new_group += 1
@@ -587,19 +742,35 @@ class Generator:
             if not self.last_plan_was_coverage:
                 self.plans_since_new_group += 1
             return
-        if outcome.mismatch in self.known_groups:
+        root = outcome.root_cause
+        if root:
+            self.root_causes.setdefault(outcome.mismatch, root)
+        root_known = bool(root and root in self.known_root_causes)
+        if outcome.mismatch in self.known_groups or root_known:
             self.stats['known_repeats'] += 1
+            if root_known:
+                self.stats['known_root_repeats'] += 1
+            self.known_groups.add(outcome.mismatch)
             if not self.last_plan_was_coverage:
                 self.plans_since_new_group += 1
             self.policy.penalize(keys, 0.5)
             self.length_scale = max(0.7, self.length_scale - 0.05)
-            for action in plan.sampled_actions():
-                self.known_action_counts[action.key] += 1
-                if self.known_action_counts[action.key] >= self.retire_after:
-                    self.policy.retire([action.key])
+            if self.retire_per_group[outcome.mismatch] < self.retire_per_group_limit:
+                for action in plan.sampled_actions():
+                    if action.key not in self.coverage.tier0_keys:
+                        continue
+                    self.known_action_counts[action.key] += 1
+                    if (self.known_action_counts[action.key] >= self.retire_after
+                            and action.key not in self.policy.retired):
+                        self.policy.retire([action.key])
+                        self.retire_per_group[outcome.mismatch] += 1
+                        if self.retire_per_group[outcome.mismatch] >= self.retire_per_group_limit:
+                            break
             self.stats['retired_actions'] = len(self.policy.retired)
         else:
             self.known_groups.add(outcome.mismatch)
+            if root:
+                self.known_root_causes.add(root)
             self.stats['new_groups'] += 1
             self.plans_since_new_group = 0
             self.policy.boost_keys(keys, 1.5)
@@ -622,6 +793,18 @@ class Generator:
     def priority_coverage_remaining(self) -> int:
         return len(self.coverage.priority_remaining())
 
+    def tier0_coverage_complete(self) -> bool:
+        return self.coverage.tier0_complete()
+
+    def tier0_coverage_remaining(self) -> int:
+        return len(self.coverage.tier0_remaining())
+
+    def tier1_coverage_complete(self) -> bool:
+        return self.coverage.tier1_complete()
+
+    def tier1_coverage_remaining(self) -> int:
+        return len(self.coverage.tier1_remaining())
+
     def should_stop(self) -> bool:
         if self.coverage_stop and self.coverage.complete():
             return True
@@ -633,11 +816,11 @@ class Generator:
 
     # -- coverage phase ----------------------------------------------------
 
-    def _coverage_plan(self, priority_only: bool = False) -> Plan:
-        pre = self._coverage_phase('pre', priority_only)
-        mid = self._coverage_phase('mid', priority_only)
-        post = self._expand_post(self._coverage_phase('post', priority_only))
-        if priority_only:
+    def _coverage_plan(self, keys: set[str] | None = None) -> Plan:
+        pre = self._coverage_phase('pre', keys)
+        mid = self._coverage_phase('mid', keys)
+        post = self._expand_post(self._coverage_phase('post', keys))
+        if keys is not None:
             place, place_keys = self._random_place()
             route, route_keys = self._random_route()
         else:
@@ -645,15 +828,15 @@ class Generator:
             route, route_keys = self._coverage_route()
         return Plan(pre, place, place_keys, mid, route, route_keys, post)
 
-    def _coverage_phase(self, phase: str, priority_only: bool = False) -> list[Action]:
+    def _coverage_phase(self, phase: str, keys: set[str] | None = None) -> list[Action]:
         pool = self.pools[phase]
         limit = PHASE_LIMITS[phase]
         uncovered = [action for action in pool
                      if self.coverage.counts[action.key] == 0
-                     and (not priority_only or action.key in self.coverage.priority_keys)]
+                     and (keys is None or action.key in keys)]
         uncovered.sort(key=lambda action: (action.key not in self.policy.must, action.key))
         chunk = uncovered[:2 * limit]
-        target = (len(chunk) if priority_only
+        target = (len(chunk) if keys is not None
                   else max(len(chunk), self._scaled_length(limit)))
         target = min(target, 2 * limit)
         selected = list(chunk)

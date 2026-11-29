@@ -1,6 +1,6 @@
 # Algorithm v2 prototype
 
-Status: iteration 5, review only.  
+Status: iteration 6, review only.  
 Branch: `design/algo-v2`.  
 The prototype is also wired into the experiment runner as
 `--sequence-mode skeleton-random-v2`; existing modes are unchanged.
@@ -253,6 +253,58 @@ iteration 5 烟测（a9/a8，v2，最多 80 条）：
   incomplete/erroneous routing，下一条 `-routing_opt` 前的检查中止。它不是崩溃、也不是
   功能差异，是状态依赖的实现失败；当前 repair 规则只覆盖布线后的 `opt_design`。
 
+### 6.4 A+B+C：稳定性、归因、campaign 覆盖（iteration 6）
+
+iteration 6 把之前汇总的三批改动一起落实。
+
+**A. 稳定性与失败分类**
+
+- 布线后的每个 `physical_post` 动作后，Tcl 检查 `ROUTED_FULLY / ERRORS_IN_ROUTES`；
+  如果出错，先执行 `route_design -no_timing_driven -no_psir` 补线，再检查；
+  仍失败才中止。补线后保存 `stages/<label>_repair.*`。
+- `result.json` 增加 `failure_kind`：
+  `tool_crash` / `routing_incomplete` / `timeout` / `tool_error` / `null`。
+- v2 反馈按类型处理：路由失败只缩短长度、不退役参数；超时同理；崩溃才退役上下文。
+
+**B. 特征与归因**
+
+- 从 `fuzzed_netlist.json` 提取：
+  - CARRY4 的 `CI` 是否非常量、`CO/O` 是否可观察；
+  - max fanout；
+  - LUT/寄存器/SRL/DSP/BRAM/MUXF/BUFG 计数。
+- `-carry_remap` 的 must/priority 现在要求“CARRY4 的 CI 非常量且输出可观察”；
+  CI 常量的 CARRY4 不再强制这个参数。
+- 优先覆盖拆成 **tier0（特征/must 动作）** 和 **tier1（通用改写/物理动作）**；
+  tier0 先覆盖，tier1 后覆盖。
+- 因果退役只统计 tier0 动作，且每个已知组最多退役 5 个动作。
+- 新增单参数探针：命中新组后，对计划中的 pre-place tier0 动作单独跑原始输入；
+  能复现同一 `(cycle, wires)` → `root_cause=<action key>`；
+  `record_outcome` 按 root cause 合并同一根因的多个输出组。
+- v2 统计增加 `known_root_repeats`；stop/progress 记录 `known_root_causes`。
+
+**C. Campaign 覆盖与报告**
+
+- `v2-progress.json` 导出 `coverage_counts`、`full_keys`、tier0/tier1 keys/remaining、
+  features、known root causes、retired actions。
+- `run_pilot.py` 汇总 `feature-coverage.json`：
+  - 特征 × 参数的 expected/covered/missing；
+  - 所有合法动作的 campaign 覆盖率；
+  - root cause 的跨案例汇总。
+- 饱和停止仍用优先覆盖（tier0+tier1）+ 已知组 + 窗口；已知输入跳过全覆盖。
+
+iteration 6 烟测（a9/a8，v2，最多 80 条；routing 误判修复后）：
+
+| 案例 | 停止 | priority@ | full@ | 命中 | known rep | new groups | crash | routing | impl errors | root |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| a9 | 24 | 4 | - | 2 | 1 | 1 | 0 | 0 | 0 | carry_remap |
+| a8 | 20 | 5 | - | 10 | 9 | 1 | 1 | 0 | 1 | carry_remap |
+
+- tier0/tier1 都在 priority@ 完成；已知输入跳过剩余 16/20 项全覆盖。
+- 单参数探针：a8 一次命中 carry_remap；a9 依次试了 srl/shift/carry/muxf，carry 复现同一组。
+- 特征覆盖矩阵：所有 expected 特征×参数都已覆盖；full legal 66/80，缺的 14 项是已知输入主动跳过的空操作/锚点。
+- a8 的 1 条 tool_crash 是 variant-017（returncode 139），不是 routing；补线规则没有覆盖崩溃，崩溃仍单独分类。
+- 失败分类修复后，不再把 Tcl 回显的检查文本当成 routing failure。
+
 ## 7. 生成流程
 
 ```text
@@ -261,21 +313,24 @@ iteration 5 烟测（a9/a8，v2，最多 80 条）：
   2. 先跑 original / explicit-default 对照
      命中的 cycle + wires 记为 known_groups
   3. 覆盖阶段:
-        优先覆盖：特征相关参数 + 必选参数 + 通用改写参数
+        tier0：特征/must 动作
+        tier1：通用改写/物理动作
         如果没有已知组：再执行所有合法动作 + 锚点的全覆盖
         如果已经有已知组：跳过全覆盖，直接进入随机阶段
         记录覆盖
         每条结果喂回 record_outcome
-  4. 在线随机阶段:
+  4. 在线阶段:
         每条前检查 should_stop（饱和 / 覆盖停止）
         采样扁正态长度（受 length_scale 影响）
         加权采样三阶段动作（已有已知组惩罚、退役）
         采样布局/布线锚点
         插入 repair / reroute_cleanup
+        布线后 physical_post 后必要时补线
         相似度过滤
+        命中新组 → 单参数探针 → root_cause
         跑完一条 → record_outcome → 再生成下一条
         should_stop 为真 → 写 v2-stop.json，结束该网表
-  5. 输出统计
+  5. 输出统计 + v2-progress + campaign feature/root coverage
 ```
 
 `coverage_stop=True` 时覆盖完成后停止；默认关闭。
@@ -286,7 +341,7 @@ iteration 5 烟测（a9/a8，v2，最多 80 条）：
 prototype/algo_v2/
 ├── __init__.py
 ├── generator.py          # 独立原型，可运行、可测试
-├── test_generator.py     # 23 项离线测试
+├── test_generator.py     # 30 项离线测试
 ├── offline_validation.py # 与现有 generate_tcl 对接的离线验证
 ├── VALIDATION.md         # iteration 2 的 8 案例验证结果
 └── README.md             # 本文档
@@ -332,8 +387,18 @@ python3 prototype/algo_v2/test_generator.py -v
 - 已知组网表会跳过低价值全覆盖；无命中网表仍执行全覆盖。因此“所有合法动作覆盖”在饱和网表上不保证。
 - 锚点/空操作参数仍属于全覆盖层，但不再占用优先层的 1–2 条计划。
 - 优先层实际用了 3 条而不是 1–2 条；priority 集合的大小仍受三阶段上限约束。
-- 布线后的 `phys_opt_design` 也可能留下布线错误（iteration 5 a8 variant-021）；当前
-  repair 规则只覆盖布线后的 `opt_design`，还没有覆盖 `phys_opt_design` 后的补线。
+- iteration 6 已给布线后的 `phys_opt_design` 加条件补线，但补线会改变时序/布线状态，
+  需要在后续阶段重新检查。
+- 单参数探针目前只覆盖 pre-place 的 tier0 动作；mid/post 命中仍归类为 state/unknown。
+- a9 烟测依次探了 srl/shift/carry/muxf 四个动作；探针顺序还可以按 CI/特征进一步优化。
+- 探针耗时没有计入 `tool_seconds`，正式比较工具时间时需要补上。
+- 已知重复组会映射到已记录的 root cause，但 root cause 仍是动作 key，不是最小化指纹。
+- 布线后补线规则处理 routing error，不处理 segfault；a8 的 tool_crash 仍会单独出现。
+- `max_fanout` 用网表端口出现次数近似，`has_carry_observable` 用输出网络是否出现多次判断；
+  都是启发式，需要在真实 DCP 上复核。
+- `feature-coverage.json` 是 campaign 报告，还没有反过来调度“下一份网表选什么特征”；
+  下一步才能做主动矩阵调度。
+- root cause 目前是动作 key，不是最小化指纹；跨案例相同动作会合并，但仍需最小化确认。
 - 锚点覆盖仍按参数项，不覆盖所有合法组合；例如 `-clock_vtree_type` 与 `-no_psip` 的组合不在覆盖表里。
 - 特征规则本身仍是静态的；iteration 3 通过结果反馈做衰减，但还没有“CARRY4 的 CI 非常量”这类结构条件。
 - 饱和停止可能错过很晚才出现的新组；20/12 条窗口是经验值，需要更多案例验证。
@@ -356,4 +421,5 @@ python3 prototype/algo_v2/test_generator.py -v
 - **Iteration 2 (2026-11-29)**：增加 `Plan.to_stages()`，与现有 `generate_tcl()` 对接；在 8 个 ladder 案例上生成 1024 条计划，0 个 Tcl 错误，覆盖全部合法动作和锚点参数，7 条计划完成覆盖。详见 [VALIDATION.md](VALIDATION.md)。
 - **Iteration 3 (2026-11-29)**：加入在线反馈、已知组惩罚、新组 boost、崩溃惩罚、长度自适应、对照组种子，以及断点续跑时的缓存结果回放；运行器支持 `--sequence-mode skeleton-random-v2`。18 项原型测试通过；在线/续跑烟测通过。
 - **Iteration 4 (2026-11-29)**：加入饱和停止、对照命中短窗口、已知因果动作退役；a9 在 27 条停止、命中降到 3；a8 在 19 条停止、命中降到 10。20 项原型测试通过。
-- **Iteration 5 (2026-11-29)**：覆盖改成“特征 × 参数优先”；优先层 1–2 条完成；已知组网表跳过全覆盖；饱和停止改用优先覆盖条件。23 项原型测试通过。
+- **Iteration 5 (2026-11-29)**：覆盖改成“特征 × 参数优先”；优先层 3 条完成；已知组网表跳过全覆盖；饱和停止改用优先覆盖条件。23 项原型测试通过。
+- **Iteration 6 (2026-11-29)**：A+B+C 一起落地——布线后 `phys_opt_design` 条件补线、`failure_kind` 分类、从网表提取 CI/observable/fanout、tier0/tier1 覆盖、退役收窄、单参数探针与 root cause、campaign 特征/根因覆盖报告。30 项原型测试通过。烟测 a9 24 条/2 命中、a8 20 条/10 命中，root 都归到 `pre:opt_design -carry_remap`；routing 误判已修复；a8 仍有 1 条 tool_crash。

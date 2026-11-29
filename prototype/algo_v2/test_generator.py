@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import copy
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -70,6 +72,12 @@ class Coverage(unittest.TestCase):
         bram = g.Generator(g.Features(has_bram=True), seed=1)
         self.assertIn('pre:opt_design -bram_power_opt', bram.coverage.priority_keys)
         self.assertIn('mid:phys_opt_design -bram_register_opt', bram.coverage.priority_keys)
+
+    def test_tier0_tier1_split(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1)
+        self.assertIn('pre:opt_design -carry_remap', gen.coverage.tier0_keys)
+        self.assertIn('pre:opt_design -retarget', gen.coverage.tier1_keys)
+        self.assertNotIn('pre:opt_design -retarget', gen.coverage.tier0_keys)
 
     def test_priority_coverage_skips_full_after_known_group(self):
         gen = g.Generator(g.Features(has_carry=True), seed=1)
@@ -178,6 +186,32 @@ class Policies(unittest.TestCase):
         self.assertEqual(features.lut_count, 10)
         self.assertEqual(features.reg_count, 8)
 
+    def test_netlist_carry_ci_features(self):
+        def document(ci_net):
+            return {'new': {'modules': [
+                {'name': 'VCC', 'ports': {'P': {'net_ids': [1]}}},
+                {'name': 'IBUF', 'ports': {'I': {'net_ids': [9]}, 'O': {'net_ids': [2]}}},
+                {'name': 'CARRY4', 'ports': {
+                    'CI': {'net_ids': [ci_net]},
+                    'CYINIT': {'net_ids': [1]},
+                    'DI': {'net_ids': [1, 1, 1, 1]},
+                    'S': {'net_ids': [1, 1, 1, 1]},
+                    'CO': {'net_ids': [3, 4, 5, 6]},
+                    'O': {'net_ids': [7, 8, 9, 10]}}},
+                {'name': 'OBUF', 'ports': {'I': {'net_ids': [3]}, 'O': {'net_ids': [11]}}},
+            ]}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'netlist.json'
+            path.write_text(json.dumps(document(2)))
+            features = g.features_from_netlist(path)
+            self.assertTrue(features.has_carry_ci)
+            self.assertTrue(features.has_carry_observable)
+            self.assertGreater(features.max_fanout, 0)
+            path.write_text(json.dumps(document(1)))
+            features = g.features_from_netlist(path)
+            self.assertFalse(features.has_carry_ci)
+            self.assertTrue(features.has_carry_observable)
+
     def test_must_items_get_feature_weight(self):
         policy = g.FeaturePolicy(g.Features(has_carry=True))
         self.assertIn('pre:opt_design -carry_remap', policy.must)
@@ -195,6 +229,30 @@ class Policies(unittest.TestCase):
 
 
 class Feedback(unittest.TestCase):
+    def test_root_cause_merges_new_groups(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1)
+        plan = gen.next_plan()
+        root = 'pre:opt_design -carry_remap'
+        gen.record_outcome(plan, g.Outcome(
+            'miter_counterexample_candidate', mismatch=(0, ('_a_',)), root_cause=root))
+        self.assertEqual(gen.stats['new_groups'], 1)
+        self.assertIn(root, gen.known_root_causes)
+        gen.record_outcome(plan, g.Outcome(
+            'miter_counterexample_candidate', mismatch=(3, ('_b_',)), root_cause=root))
+        self.assertEqual(gen.stats['new_groups'], 1)
+        self.assertEqual(gen.stats['known_root_repeats'], 1)
+        self.assertIn((3, ('_b_',)), gen.known_groups)
+
+    def test_retirement_only_tier0_and_capped(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1, retire_after=1)
+        plan = gen.next_plan()
+        group = (0, ('_x_',))
+        gen.record_known_group(g.Outcome('miter_counterexample_candidate', mismatch=group))
+        gen.record_outcome(plan, g.Outcome('miter_counterexample_candidate', mismatch=group))
+        self.assertLessEqual(len(gen.policy.retired), gen.retire_per_group_limit)
+        for key in gen.policy.retired:
+            self.assertIn(key, gen.coverage.tier0_keys)
+
     def test_known_group_penalizes_repeats(self):
         gen = g.Generator(g.Features(has_carry=True), seed=1)
         plan = gen.next_plan()
@@ -218,6 +276,38 @@ class Feedback(unittest.TestCase):
         self.assertIn(group, gen.known_groups)
         self.assertEqual(gen.stats['new_groups'], 1)
         self.assertGreater(gen.policy.weight(key), before)
+
+    def test_routing_failure_does_not_retire_parameters(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1)
+        plan = gen.next_plan()
+        key = plan.sampled_actions()[0].key
+        before = gen.policy.weight(key)
+        gen.record_outcome(plan, g.Outcome('implementation_error',
+                                           failure_kind='routing_incomplete'))
+        self.assertEqual(gen.stats['routing_failures'], 1)
+        self.assertEqual(gen.policy.weight(key), before)
+        self.assertLess(gen.length_scale, 1.0)
+
+    def test_timeout_shortens_without_retirement(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1)
+        plan = gen.next_plan()
+        key = plan.sampled_actions()[0].key
+        before = gen.policy.weight(key)
+        gen.record_outcome(plan, g.Outcome('implementation_error',
+                                           failure_kind='timeout'))
+        self.assertEqual(gen.stats['timeouts'], 1)
+        self.assertEqual(gen.policy.weight(key), before)
+        self.assertLess(gen.length_scale, 1.0)
+
+    def test_tool_crash_failure_kind_counts_as_crash(self):
+        gen = g.Generator(g.Features(has_carry=True), seed=1)
+        plan = gen.next_plan()
+        key = plan.sampled_actions()[0].key
+        before = gen.policy.weight(key)
+        gen.record_outcome(plan, g.Outcome('implementation_error',
+                                           failure_kind='tool_crash'))
+        self.assertEqual(gen.stats['crashes'], 1)
+        self.assertLess(gen.policy.weight(key), before)
 
     def test_crash_penalizes_and_shortens(self):
         gen = g.Generator(g.Features(has_carry=True), seed=1)
@@ -246,7 +336,8 @@ class Feedback(unittest.TestCase):
     def test_retirement_after_repeated_known_group(self):
         gen = g.Generator(g.Features(has_carry=True), seed=1, retire_after=2)
         plan = gen.next_plan()
-        key = plan.sampled_actions()[0].key
+        key = next(action.key for action in plan.sampled_actions()
+                   if action.key in gen.coverage.tier0_keys)
         group = (0, ('_x_',))
         gen.record_known_group(g.Outcome('miter_counterexample_candidate', mismatch=group))
         gen.record_outcome(plan, g.Outcome('miter_counterexample_candidate', mismatch=group))

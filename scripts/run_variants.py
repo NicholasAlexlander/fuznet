@@ -112,6 +112,23 @@ def normalized(path):
     return ' '.join(re.sub(r'\(\*.*?\*\)', '', source, flags=re.S).split())
 
 
+def classify_failure(vivado, log):
+    """Classify implementation failures so the v2 feedback can react per kind."""
+    code = vivado.get('returncode')
+    if code in (134, 139) or 'Abnormal program termination' in log:
+        return 'tool_crash'
+    if vivado.get('state') == 'timeout':
+        return 'timeout'
+    # Successful Vivado logs echo the generated Tcl checks, including the
+    # literal "incomplete or erroneous routing" string. Only classify a real
+    # implementation failure when Vivado itself returned nonzero.
+    if code in (0, None):
+        return None
+    if 'incomplete or erroneous routing' in log and 'while executing' in log:
+        return 'routing_incomplete'
+    return 'tool_error'
+
+
 def mismatch_signature(folder):
     """Return (cycle, triggered wires) from the Verilator replay log, if any."""
     log = folder / 'logs' / 'verilator_run.log'
@@ -512,6 +529,16 @@ def generate_tcl(stages, info, threads, *, skeleton=False):
                       'flush $timing', f'snapshot {label}', f'puts "STAGE_DONE {label}"']
             if command == 'power_opt_design':
                 lines.append(f'report_power_opt -file stages/{label}.power.txt')
+        if kind == 'physical_post' and skeleton:
+            # A post-route physical optimization can leave routing errors.
+            # Repair with a complete route that does not use -tns_cleanup.
+            lines += [
+                'if {![report_route_status -boolean_check ROUTED_FULLY] || [report_route_status -boolean_check ERRORS_IN_ROUTES]} {',
+                '  route_design -no_timing_driven -no_psir',
+                '  if {![report_route_status -boolean_check ROUTED_FULLY] || [report_route_status -boolean_check ERRORS_IN_ROUTES]} {error "physical repair failed"}',
+                f'  snapshot {label}_repair',
+                '}',
+            ]
         if kind in ('route', 'reroute', 'repair', 'reroute_cleanup') or (kind == 'physical_post' and not skeleton):
             lines.append(check_routing)
         if kind == 'place':
@@ -575,6 +602,61 @@ def verify(folder, info, args):
     return result
 
 
+def probe_pre_action(case, action, info, args):
+    """Run one pre-place action alone on the original input and verify it."""
+    slug = hashlib.sha256(action.key.encode()).hexdigest()[:12]
+    probe = case / 'probes' / slug
+    cache = probe / 'probe.json'
+    if cache.exists():
+        return json.loads(cache.read_text())
+    probe.mkdir(parents=True, exist_ok=True)
+    (probe / 'logs').mkdir(exist_ok=True)
+    for name in ('fuzzed_netlist.v', 'cell_sim.v'):
+        source = case / name
+        if source.exists():
+            shutil.copy2(source, probe / name)
+    tcl = [
+        f'set_param general.maxThreads {args.threads}',
+        'read_verilog fuzzed_netlist.v',
+        f'link_design -part {tcl_string(info["part"])} -top {tcl_string(info["top"])}',
+        f'create_clock -name clk -period {info["clock_period"]} [get_ports clk]',
+        'write_verilog -force -mode funcsim -rename_top synth synth.v',
+        *action.commands,
+        'write_verilog -force -mode funcsim -rename_top impl impl.v',
+        'exit 0',
+    ]
+    (probe / 'probe.tcl').write_text('\n'.join(tcl) + '\n')
+    vivado = execute([args.vivado_bin, '-mode', 'batch', '-log', 'logs/vivado.log',
+                      '-journal', 'logs/vivado.jou', '-source', 'probe.tcl'],
+                     probe, probe / 'logs/console.log', args.timeout)
+    result = {'action': action.key, 'commands': list(action.commands), 'vivado': vivado}
+    if (probe / 'synth.v').exists() and (probe / 'impl.v').exists():
+        result['verification'] = verify(probe, info, args)
+        result['mismatch'] = mismatch_signature(probe)
+    write_json(cache, result)
+    return result
+
+
+def classify_root_cause(case, plan, info, args, mismatch, generator):
+    """Probe pre-place feature actions; return the one reproducing the same mismatch."""
+    if not mismatch:
+        return None
+    candidates = [action for action in plan.pre
+                  if action.key.startswith('pre:opt_design ')
+                  and action.key in generator.coverage.tier0_keys
+                  and len(action.commands) == 1]
+    candidates.sort(key=lambda action: action.key not in generator.policy.must)
+    for action in candidates[:4]:
+        probe = probe_pre_action(case, action, info, args)
+        probe_mismatch = probe.get('mismatch')
+        if probe_mismatch is None:
+            continue
+        probe_mismatch = (probe_mismatch[0], tuple(probe_mismatch[1]))
+        if probe_mismatch == tuple(mismatch):
+            return action.key
+    return None
+
+
 def run_case(case, args, version, tools, *, candidate_limit=None):
     info = metadata(case, args)
     output = case / 'variants' / args.run_name
@@ -618,9 +700,12 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
         from prototype.algo_v2.generator import Generator, Outcome, features_from_case
         case_data = (json.loads((case / 'case.json').read_text())
                      if (case / 'case.json').exists() else {})
+        netlist_json = case / 'fuzzed_netlist.json'
         v2_seed = int(hashlib.sha256(
             f'{args.seed}:{info["seed"]}:{digest(source)}:v2'.encode()).hexdigest()[:16], 16)
-        v2_generator = Generator(features_from_case(case_data), seed=v2_seed)
+        v2_generator = Generator(
+            features_from_case(case_data, netlist_json if netlist_json.is_file() else None),
+            seed=v2_seed)
     elif not args.paired_search:
         for number in range(1, args.variants + 1):
             for _ in range(1000):
@@ -648,9 +733,14 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
                     'coverage_remaining': v2_generator.coverage_remaining(),
                     'priority_complete': v2_generator.priority_coverage_complete(),
                     'priority_remaining': v2_generator.priority_coverage_remaining(),
+                    'tier0_complete': v2_generator.tier0_coverage_complete(),
+                    'tier0_remaining': v2_generator.tier0_coverage_remaining(),
+                    'tier1_complete': v2_generator.tier1_coverage_complete(),
+                    'tier1_remaining': v2_generator.tier1_coverage_remaining(),
                     'last_similarity': v2_generator.last_similarity,
                     'stats': dict(v2_generator.stats),
                     'known_groups': len(v2_generator.known_groups),
+                    'known_root_causes': sorted(v2_generator.known_root_causes),
                     'length_scale': v2_generator.length_scale,
                     'controls_hit': v2_generator.controls_hit,
                     'plans_since_new_group': v2_generator.plans_since_new_group,
@@ -693,6 +783,8 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
                     export_hash=cached.get('export_hash'),
                     crash=bool(cached.get('crash',
                                           cached.get('vivado', {}).get('returncode') in (134, 139))),
+                    failure_kind=cached.get('failure_kind'),
+                    root_cause=cached.get('root_cause'),
                 )
                 if name in v2_plans:
                     v2_generator.record_outcome(v2_plans[name], outcome)
@@ -754,10 +846,19 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
             result['same_export_as_original'] = original.exists() and normalized(original) == normalized(folder / 'impl.v')
         result['crash'] = (result.get('vivado', {}).get('returncode') in (134, 139)
                            or 'Abnormal program termination' in log)
+        result['failure_kind'] = classify_failure(vivado, log)
         if result['status'].endswith('interrupted'):
             write_json(folder / 'interrupted.json', result)
             break
         result['mismatch'] = mismatch_signature(folder)
+        root_cause = None
+        if (v2_generator is not None and name in v2_plans
+                and result.get('mismatch') is not None
+                and result['mismatch'] not in v2_generator.known_groups):
+            root_cause = classify_root_cause(
+                case, v2_plans[name], info, args,
+                result['mismatch'], v2_generator)
+            result['root_cause'] = root_cause
         if v2_generator is not None:
             mismatch = result['mismatch']
             if mismatch is not None:
@@ -767,6 +868,8 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
                 mismatch=mismatch,
                 export_hash=result.get('export_hash'),
                 crash=bool(result.get('crash')),
+                failure_kind=result.get('failure_kind'),
+                root_cause=root_cause,
             )
             if name in v2_plans:
                 v2_generator.record_outcome(v2_plans[name], outcome)
@@ -778,7 +881,12 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
                     'coverage_remaining': v2_generator.coverage_remaining(),
                     'priority_complete': v2_generator.priority_coverage_complete(),
                     'priority_remaining': v2_generator.priority_coverage_remaining(),
+                    'tier0_complete': v2_generator.tier0_coverage_complete(),
+                    'tier0_remaining': v2_generator.tier0_coverage_remaining(),
+                    'tier1_complete': v2_generator.tier1_coverage_complete(),
+                    'tier1_remaining': v2_generator.tier1_coverage_remaining(),
                     'known_groups': len(v2_generator.known_groups),
+                    'known_root_causes': sorted(v2_generator.known_root_causes),
                     'length_scale': v2_generator.length_scale,
                     'controls_hit': v2_generator.controls_hit,
                     'plans_since_new_group': v2_generator.plans_since_new_group,
@@ -786,6 +894,13 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
                     'stats': dict(v2_generator.stats),
                 })
                 result['v2'] = v2_info[name]
+                if result.get('mismatch') is not None:
+                    group = (result['mismatch'][0], tuple(result['mismatch'][1]))
+                    mapped = v2_generator.root_causes.get(group)
+                    if mapped:
+                        v2_info[name]['root_cause'] = mapped
+                        result['root_cause'] = mapped
+                        result['v2'] = v2_info[name]
         result['artifact_sha256'] = artifact_hashes(folder)
         write_json(result_file, result)
         rows.append(result)
@@ -800,6 +915,24 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
                                    'distinct_functional_exports': len({r['export_hash'] for r in group if r.get('export_hash')}),
                                    'tool_seconds': sum(r['vivado']['seconds'] + r.get('verification', {}).get('execution', {}).get('seconds', 0) for r in group)}
             write_json(output / f'checkpoint-{count}.json', checkpoint)
+    if v2_generator is not None:
+        write_json(output / 'v2-progress.json', {
+            'features': dict(v2_generator.policy.features.__dict__),
+            'coverage_counts': dict(v2_generator.coverage.counts),
+            'full_keys': sorted(v2_generator.coverage.keys),
+            'priority_keys': sorted(v2_generator.coverage.priority_keys),
+            'priority_remaining': v2_generator.coverage.priority_remaining(),
+            'tier0_keys': sorted(v2_generator.coverage.tier0_keys),
+            'tier0_remaining': v2_generator.coverage.tier0_remaining(),
+            'tier1_keys': sorted(v2_generator.coverage.tier1_keys),
+            'tier1_remaining': v2_generator.coverage.tier1_remaining(),
+            'full_remaining': v2_generator.coverage.remaining(),
+            'known_groups': len(v2_generator.known_groups),
+            'known_root_causes': sorted(v2_generator.known_root_causes),
+            'controls_hit': v2_generator.controls_hit,
+            'retired_actions': sorted(v2_generator.policy.retired),
+            'stats': dict(v2_generator.stats),
+        })
     if v2_generator is not None and v2_generator.should_stop():
         reason = ('coverage'
                   if v2_generator.coverage_stop and v2_generator.coverage.complete()
@@ -809,11 +942,16 @@ def run_case(case, args, version, tools, *, candidate_limit=None):
             'variants': len(v2_plans),
             'priority_complete': v2_generator.priority_coverage_complete(),
             'priority_remaining': v2_generator.priority_coverage_remaining(),
+            'tier0_complete': v2_generator.tier0_coverage_complete(),
+            'tier0_remaining': v2_generator.tier0_coverage_remaining(),
+            'tier1_complete': v2_generator.tier1_coverage_complete(),
+            'tier1_remaining': v2_generator.tier1_coverage_remaining(),
             'full_coverage_complete': v2_generator.coverage_complete(),
             'full_remaining': v2_generator.coverage_remaining(),
             'coverage_complete': v2_generator.coverage_complete(),
             'controls_hit': v2_generator.controls_hit,
             'known_groups': len(v2_generator.known_groups),
+            'known_root_causes': sorted(v2_generator.known_root_causes),
             'plans_since_new_group': v2_generator.plans_since_new_group,
             'retired_actions': sorted(v2_generator.policy.retired),
             'stats': dict(v2_generator.stats),

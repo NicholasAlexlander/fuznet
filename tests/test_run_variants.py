@@ -323,6 +323,32 @@ class ParallelCampaign(unittest.TestCase):
                                 for command in commands))
 
 
+class FailureHelpers(unittest.TestCase):
+    def test_classify_failure_kinds(self):
+        self.assertEqual(RUNNER.classify_failure(
+            {'returncode': 139}, 'Abnormal program termination (11)'), 'tool_crash')
+        self.assertEqual(RUNNER.classify_failure(
+            {'returncode': 1}, 'incomplete or erroneous routing\nwhile executing'), 'routing_incomplete')
+        self.assertEqual(RUNNER.classify_failure(
+            {'state': 'timeout', 'returncode': None}, ''), 'timeout')
+        self.assertEqual(RUNNER.classify_failure(
+            {'returncode': 1}, 'some other error'), 'tool_error')
+        self.assertIsNone(RUNNER.classify_failure(
+            {'returncode': 0},
+            'if {![report_route_status ...]} {error "incomplete or erroneous routing"}'))
+
+    def test_skeleton_physical_post_gets_conditional_repair(self):
+        stages = {'place': ['place_design'], 'route': ['route_design'],
+                  'physical_post': ['phys_opt_design -critical_cell_opt']}
+        info = {'part': 'xc7a35ticsg324-1L', 'top': 'top', 'clock_period': 10.0}
+        tcl = RUNNER.generate_tcl(stages, info, 2, skeleton=True)
+        self.assertIn('physical repair failed', tcl)
+        self.assertIn('route_design -no_timing_driven -no_psir', tcl)
+        self.assertIn('snapshot 03_physical_post_repair', tcl)
+        fixed = RUNNER.generate_tcl(stages, info, 2, skeleton=False)
+        self.assertNotIn('physical repair failed', fixed)
+
+
 class OutcomeSignature(unittest.TestCase):
     def test_mismatch_signature_parses_verilator_log(self):
         with tempfile.TemporaryDirectory() as directory:
