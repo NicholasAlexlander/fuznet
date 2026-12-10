@@ -44,9 +44,13 @@ Module::Module(Id module_id, const ModuleSpec& spec_ref, std::mt19937_64& rng)
 
     for (const auto& param_spec : spec_ref.params) {
         std::string value;
-        value.reserve(param_spec.width);
-        for (int i = 0; i < param_spec.width; ++i)
-            value.push_back((rng() & 1) ? '1' : '0');
+        if (!param_spec.constant_bits.empty()) {
+            value = param_spec.constant_bits;
+        } else {
+            value.reserve(param_spec.width);
+            for (int i = 0; i < param_spec.width; ++i)
+                value.push_back((rng() & 1) ? '1' : '0');
+        }
         param_values.emplace(param_spec.name, std::move(value));
     }
 }
@@ -110,9 +114,179 @@ void Netlist::add_external_nets(size_t number) {
     }
 }
 
+void Netlist::set_generation_profile(const std::map<std::string, int>& targets,
+                                     const std::map<std::string, int>& max_counts) {
+    profile_targets = targets;
+    profile_max_counts = max_counts;
+    profile_enabled = !targets.empty() || !max_counts.empty();
+
+    for (const auto& [name, target] : profile_targets) {
+        if (target < 0)
+            throw std::runtime_error("Negative profile target for " + name);
+        try {
+            lib.get_module(name);
+        } catch (const std::exception&) {
+            throw std::runtime_error("Profile target is not in the cell library: " + name);
+        }
+        auto max_it = profile_max_counts.find(name);
+        if (max_it != profile_max_counts.end() && max_it->second < target)
+            throw std::runtime_error("Profile max_count is below target for " + name);
+    }
+    for (const auto& [name, maximum] : profile_max_counts) {
+        if (maximum < 0)
+            throw std::runtime_error("Negative profile max_count for " + name);
+        try {
+            lib.get_module(name);
+        } catch (const std::exception&) {
+            throw std::runtime_error("Profile max_count module is not in the cell library: " + name);
+        }
+    }
+}
+
+int Netlist::module_count(const std::string& name) const {
+    return static_cast<int>(std::count_if(modules.begin(), modules.end(),
+        [&](const auto& module) { return module->spec.name == name; }));
+}
+
+bool Netlist::module_allowed(const ModuleSpec& ms) const {
+    auto it = profile_max_counts.find(ms.name);
+    return it == profile_max_counts.end() || module_count(ms.name) < it->second;
+}
+
+bool Netlist::generation_profile_complete() const {
+    for (const auto& [name, target] : profile_targets)
+        if (module_count(name) < target)
+            return false;
+    return true;
+}
+
+std::map<std::string, int> Netlist::generation_counts() const {
+    std::map<std::string, int> counts;
+    for (const auto& module : modules)
+        ++counts[module->spec.name];
+    return counts;
+}
+
 void Netlist::add_random_module() {
-    const ModuleSpec& spec_ref = lib.get_random_module();
+    std::vector<std::string> deficits;
+    if (profile_enabled) {
+        for (const auto& [name, target] : profile_targets)
+            if (module_count(name) < target)
+                deficits.push_back(name);
+    }
+
+    const ModuleSpec& spec_ref = lib.get_random_module([&](const ModuleSpec& ms) {
+        if (profile_enabled && !module_allowed(ms))
+            return false;
+        if (!deficits.empty())
+            return std::find(deficits.begin(), deficits.end(), ms.name) != deficits.end();
+        return true;
+    });
     make_module(spec_ref);
+}
+
+void Netlist::fill_generation_targets() {
+    if (!profile_enabled) return;
+    int guard = 0;
+    while (!generation_profile_complete()) {
+        add_random_module();
+        if (++guard > 10000)
+            throw std::runtime_error("Unable to satisfy generation profile targets");
+    }
+}
+
+void Netlist::connect_module_inputs(Module* module,
+                                    const std::map<std::string, Net*>& overrides) {
+    for (auto& input : module->inputs) {
+        auto override = overrides.find(input->spec.name);
+        for (int bit = 0; bit < input->width; ++bit) {
+            Net* source = override == overrides.end() ? nullptr : override->second;
+            if (!source) {
+                if (!input->spec.constant_bits.empty())
+                    source = get_constant_net(input->spec.constant_bits[bit]);
+                else if (input->spec.net_type == NetType::CLK)
+                    source = get_random_net([](const Net* net) {
+                        return net->net_type == NetType::CLK;
+                    });
+                else
+                    source = get_random_net([&](const Net* net) {
+                        return net->net_type == input->spec.net_type;
+                    });
+            }
+            input->nets[bit] = source;
+            source->add_sink(input.get(), bit);
+        }
+    }
+}
+
+void Netlist::create_module_outputs(Module* module) {
+    for (auto& output : module->outputs) {
+        for (int bit = 0; bit < output->width; ++bit) {
+            Net* destination = make_net(output->spec.net_type);
+            output->nets[bit] = destination;
+            destination->driver = PortBit{output.get(), bit};
+        }
+    }
+}
+
+void Netlist::add_chain(const std::string& module_name, int length,
+                        const std::string& data_input,
+                        const std::string& data_output,
+                        bool feedback) {
+    if (length <= 0) return;
+    const ModuleSpec& spec = lib.get_module(module_name);
+
+    Net* previous = nullptr;
+    Port* first_data_port = nullptr;
+    for (int stage = 0; stage < length; ++stage) {
+        Module* module = make_module(spec, false);
+        Port* data_port = nullptr;
+        Port* output_port = nullptr;
+        for (const auto& input : module->inputs)
+            if (input->spec.name == data_input)
+                data_port = input.get();
+        for (const auto& output : module->outputs)
+            if (output->spec.name == data_output)
+                output_port = output.get();
+        if (!data_port || !output_port)
+            throw std::runtime_error("Chain module lacks requested data ports: " + module_name);
+
+        if (stage == 0)
+            first_data_port = data_port;
+        std::map<std::string, Net*> overrides;
+        if (previous)
+            overrides[data_input] = previous;
+        connect_module_inputs(module, overrides);
+        create_module_outputs(module);
+        previous = output_port->nets[0];
+    }
+
+    if (feedback && first_data_port && previous &&
+        first_data_port->nets[0] != previous) {
+        Net* old = first_data_port->nets[0];
+        old->remove_sink(PortBit{first_data_port, 0});
+        first_data_port->nets[0] = previous;
+        previous->add_sink(first_data_port, 0);
+    }
+}
+
+void Netlist::add_constant_lut_ff(const std::string& lut_name,
+                                  const std::string& ff_name,
+                                  bool value) {
+    Module* lut = make_module(lib.get_module(lut_name), false);
+    for (const auto& param : lut->spec.params) {
+        if (param.name == "INIT") {
+            lut->param_values["INIT"] = std::string(param.width, value ? '1' : '0');
+            break;
+        }
+    }
+    connect_module_inputs(lut, {});
+    create_module_outputs(lut);
+    Net* data = lut->outputs.front()->nets.front();
+
+    Module* ff = make_module(lib.get_module(ff_name), false);
+    connect_module_inputs(ff, {{"D", data}});
+    create_module_outputs(ff);
 }
 
 void Netlist::add_undriven_nets(NetType type, size_t n) {
@@ -121,7 +295,8 @@ void Netlist::add_undriven_nets(NetType type, size_t n) {
 }
 
 void Netlist::drive_undriven_nets(double seq_mod_prob, double seq_port_prob, bool limit_to_one, NetType type) {
-    for (auto& net_ptr : nets) {
+    for (size_t net_index = 0; net_index < nets.size(); ++net_index) {
+        Net* net_ptr = nets[net_index].get();
         if (net_ptr->driver.port || net_ptr->net_type != type) continue;
 
         std::uniform_real_distribution<double> dist(0.0, 1.0);
@@ -131,7 +306,8 @@ void Netlist::drive_undriven_nets(double seq_mod_prob, double seq_port_prob, boo
             return ms.outputs.size() == 1 &&
                    ms.outputs[0].net_type == type &&
                    ms.outputs[0].width == 1 &&
-                   !(seq_mod && ms.combinational);
+                   !(seq_mod && ms.combinational) &&
+                   (!profile_enabled || module_allowed(ms));
         };
 
         const ModuleSpec& driver_spec = lib.get_random_module(module_filter);
@@ -139,7 +315,7 @@ void Netlist::drive_undriven_nets(double seq_mod_prob, double seq_port_prob, boo
         Module* driver_module = make_module(driver_spec, false);
         Port*   driver_port   = driver_module->outputs[0].get();
 
-        driver_port->nets[0] = net_ptr.get();
+        driver_port->nets[0] = net_ptr;
         net_ptr->driver.port = driver_port;
         net_ptr->driver.bit = 0;
         
@@ -154,6 +330,13 @@ void Netlist::drive_undriven_nets(double seq_mod_prob, double seq_port_prob, boo
                     seq_group.insert(id);
 
             for (int i = 0; i < input_port->width; ++i) {
+
+                if (!input_port->spec.constant_bits.empty()) {
+                    Net* source = get_constant_net(input_port->spec.constant_bits[i]);
+                    input_port->nets[i] = source;
+                    source->add_sink(input_port.get(), i);
+                    continue;
+                }
 
                 bool seq_port = dist(rng) < seq_port_prob;
 
@@ -203,6 +386,33 @@ void Netlist::buffer_unconnected_outputs() {
         );
 }
 
+void Netlist::ensure_observable_output() {
+    if (std::any_of(nets.begin(), nets.end(), [](const auto& net) {
+            return net->net_type == NetType::EXT_OUT;
+        })) return;
+
+    auto internal_logic = [](const Net* net) {
+        if (net->net_type != NetType::LOGIC || !net->driver.port) return false;
+        const Module* driver = net->driver.port->parent;
+        return !driver->is_buffer() && driver->spec.name != "GND" && driver->spec.name != "VCC";
+    };
+    if (!std::any_of(nets.begin(), nets.end(), [&](const auto& net) {
+            return internal_logic(net.get());
+        })) {
+        const ModuleSpec& spec = lib.get_random_module([&](const ModuleSpec& candidate) {
+            auto is_logic = [](const PortSpec& port) { return port.net_type == NetType::LOGIC; };
+            return (!profile_enabled || module_allowed(candidate)) &&
+                   std::any_of(candidate.inputs.begin(), candidate.inputs.end(), is_logic) &&
+                   std::any_of(candidate.outputs.begin(), candidate.outputs.end(), is_logic);
+        });
+        make_module(spec);
+        buffer_unconnected_outputs();
+        if (get_stats().output_nets > 0) return;
+    }
+    Net* source = get_random_net(internal_logic);
+    add_buffer(source, lib.get_random_buffer(NetType::LOGIC, NetType::EXT_OUT));
+}
+
 void Netlist::add_buffer(Net* drive_net, const ModuleSpec& buffer_spec, bool create_output) {
     auto buffer_module = std::make_unique<Module>(modules.size(), buffer_spec, rng);
 
@@ -237,9 +447,9 @@ Module* Netlist::make_module(const ModuleSpec& spec_ref, bool connect_random, in
 
     for (auto& input_port : module_ptr->inputs)
         for (int i = 0; i < input_port->width; ++i) {
-            Net* source = get_random_net(
-                [&](const Net* n) { return n->net_type == input_port->net_type; }
-            );
+            Net* source = input_port->spec.constant_bits.empty()
+                ? get_random_net([&](const Net* n) { return n->net_type == input_port->net_type; })
+                : get_constant_net(input_port->spec.constant_bits[i]);
             input_port->nets[i] = source;
             source->add_sink(input_port.get(), i);
         }
@@ -252,6 +462,16 @@ Module* Netlist::make_module(const ModuleSpec& spec_ref, bool connect_random, in
         }
 
     return module_ptr;
+}
+
+Net* Netlist::get_constant_net(char bit) {
+    const std::string name = bit == '1' ? "VCC" : "GND";
+    for (const auto& net : nets) {
+        if (net->driver.port && net->driver.port->parent->spec.name == name)
+            return net.get();
+    }
+    Module* driver = make_module(lib.get_module(name));
+    return driver->outputs.front()->nets.front();
 }
 
 Net* Netlist::get_random_net(std::function<bool(const Net*)> filter) const {
@@ -280,7 +500,9 @@ std::set<int> Netlist::get_combinational_group(Port* input_port, bool stop_at_se
             
             if (stop_at_seq && edge_is_sequential)
                 continue; 
-            
+            if (!next_out->nets[i])
+                throw std::runtime_error("Unconnected output in " + module->spec.name +
+                                         "." + next_out->spec.name);
             bfs_queue.push(next_out->nets[i]);
         }
     }
@@ -291,6 +513,8 @@ std::set<int> Netlist::get_combinational_group(Port* input_port, bool stop_at_se
         if (!visited.insert(current->id).second) continue;
 
         for (const PortBit& sink : current->sinks) {
+            if (!sink.port || !sink.port->parent)
+                throw std::runtime_error("Invalid sink while walking combinational group");
             Module* module = sink.port->parent;
 
             for (auto& next_out : module->outputs) {
@@ -301,7 +525,9 @@ std::set<int> Netlist::get_combinational_group(Port* input_port, bool stop_at_se
                     
                     if (stop_at_seq && edge_is_sequential)
                        continue; 
-                    
+                    if (!next_out->nets[i])
+                        throw std::runtime_error("Unconnected output in " + module->spec.name +
+                                                 "." + next_out->spec.name);
                     bfs_queue.push(next_out->nets[i]);
                 }
             }      

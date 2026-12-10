@@ -14,11 +14,13 @@ struct PortSpec {
     PortDir     port_dir;
     int         width;
     NetType     net_type;
+    std::string constant_bits;
 };
 
 struct ParamSpec {
     std::string name;
     int         width;
+    std::string constant_bits;
 };
 
 struct ModuleSpec {

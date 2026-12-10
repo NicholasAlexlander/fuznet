@@ -24,6 +24,14 @@ Library::Library(const std::string& filename, std::mt19937_64& rng)
             const std::string type_str  = port_node["type"].as<std::string>("logic");
 
             port_spec.width = port_node["width"].as<int>(1);
+            if (port_node["constant"]) {
+                port_spec.constant_bits = port_node["constant"].as<std::string>();
+                if (dir_str != "input" ||
+                    port_spec.constant_bits.size() != static_cast<size_t>(port_spec.width) ||
+                    port_spec.constant_bits.find_first_not_of("01") != std::string::npos) {
+                    throw std::runtime_error("Invalid constant input: " + module_name + "." + port_spec.name);
+                }
+            }
 
             if      (type_str == "clk")      port_spec.net_type = NetType::CLK;
             else if (type_str == "ext_clk")  port_spec.net_type = NetType::EXT_CLK;
@@ -61,6 +69,18 @@ Library::Library(const std::string& filename, std::mt19937_64& rng)
                 ParamSpec param_spec;
                 param_spec.name  = param_pair.first.as<std::string>();
                 param_spec.width = param_pair.second["width"].as<int>();
+                if (param_pair.second["constant"]) {
+                    param_spec.constant_bits =
+                        param_pair.second["constant"].as<std::string>();
+                    if (param_spec.constant_bits.size() !=
+                            static_cast<size_t>(param_spec.width) ||
+                        param_spec.constant_bits.find_first_not_of("01") !=
+                            std::string::npos) {
+                        throw std::runtime_error(
+                            "Invalid constant parameter: " + module_name + "." +
+                            param_spec.name);
+                    }
+                }
                 module_spec.params.push_back(param_spec);
             }
 
@@ -74,6 +94,19 @@ Library::Library(const std::string& filename, std::mt19937_64& rng)
         modules.emplace(module_name, module_spec);
         module_names.push_back(module_name);
     }
+}
+
+void Library::apply_module_weights(const std::map<std::string, int>& weights) {
+    for (const auto& [name, weight] : weights) {
+        auto it = modules.find(name);
+        if (it == modules.end())
+            throw std::runtime_error("Profile weight module is not in the cell library: " + name);
+        if (weight < 0)
+            throw std::runtime_error("Negative module weight for " + name);
+        it->second.weight = weight;
+    }
+    for (std::size_t i = 0; i < module_names.size(); ++i)
+        module_weights[i] = modules.at(module_names[i]).weight;
 }
 
 const ModuleSpec& Library::get_module(const std::string& name) const {

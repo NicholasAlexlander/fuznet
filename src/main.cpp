@@ -19,6 +19,7 @@ int main(int argc, char** argv) {
         std::string seed_str     = std::to_string(std::random_device{}());
 
         std::string json_netlist = "output/output_netlist.json";
+        std::string profile_path;
         int         keep_only    = -1;
 
         bool animate      = false;
@@ -41,6 +42,7 @@ int main(int argc, char** argv) {
         generate_mode->add_flag  ("-a,--animate", animate,      "Write DOT after each step");
         generate_mode->add_option("-c,--config",  settings_cfg, "Settings TOML");
         generate_mode->add_option("-o,--output",  out_prefix,   "Output prefix");
+        generate_mode->add_option("--profile",    profile_path, "Generation profile TOML");
         
         auto reducer_mode = app.add_subcommand("reduce", "Reduce netlist to a single output net");
         reducer_mode->add_option("-i,--input",     json_netlist, "Input JSON netlist")->required();
@@ -76,7 +78,7 @@ int main(int argc, char** argv) {
         unsigned seed = static_cast<unsigned>(seed_value);
 
         if (*generate_mode) {
-            fuznet::Orchestrator orch(lib_cfg, settings_cfg, seed, verbose, animate, json_stats);
+            fuznet::Orchestrator orch(lib_cfg, settings_cfg, seed, verbose, animate, json_stats, profile_path);
             orch.run(out_prefix);
         }
 
