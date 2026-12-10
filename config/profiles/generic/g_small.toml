@@ -1,0 +1,14 @@
+name = "g_small"
+max_iter = 1000
+stop_iter_lambda = 8
+start_input_lambda = 2
+start_undriven_lambda = 2
+max_inputs = 16
+max_outputs = 32
+prob_sequential_module = 0.08
+prob_sequential_port = 0.03
+
+[priorities]
+AddExternalNet = 2
+DriveUndrivenNets = 0
+BufferUnconnectedOutputs = 0

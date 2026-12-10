@@ -1,0 +1,14 @@
+name = "g_wide_io"
+max_iter = 2000
+stop_iter_lambda = 15
+start_input_lambda = 12
+start_undriven_lambda = 12
+max_inputs = 64
+max_outputs = 96
+prob_sequential_module = 0.10
+prob_sequential_port = 0.05
+
+[priorities]
+AddExternalNet = 12
+DriveUndrivenNets = 2
+BufferUnconnectedOutputs = 2

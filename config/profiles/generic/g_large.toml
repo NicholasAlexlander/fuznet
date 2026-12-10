@@ -1,0 +1,14 @@
+name = "g_large"
+max_iter = 4000
+stop_iter_lambda = 30
+start_input_lambda = 8
+start_undriven_lambda = 8
+max_inputs = 48
+max_outputs = 80
+prob_sequential_module = 0.15
+prob_sequential_port = 0.05
+
+[priorities]
+AddExternalNet = 8
+DriveUndrivenNets = 2
+BufferUnconnectedOutputs = 2

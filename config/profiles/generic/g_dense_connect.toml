@@ -1,0 +1,14 @@
+name = "g_dense_connect"
+max_iter = 2000
+stop_iter_lambda = 20
+start_input_lambda = 6
+start_undriven_lambda = 6
+max_inputs = 40
+max_outputs = 56
+prob_sequential_module = 0.10
+prob_sequential_port = 0.05
+
+[priorities]
+AddExternalNet = 15
+DriveUndrivenNets = 5
+BufferUnconnectedOutputs = 5

@@ -1,0 +1,14 @@
+name = "g_medium"
+max_iter = 2000
+stop_iter_lambda = 15
+start_input_lambda = 4
+start_undriven_lambda = 4
+max_inputs = 32
+max_outputs = 48
+prob_sequential_module = 0.10
+prob_sequential_port = 0.05
+
+[priorities]
+AddExternalNet = 5
+DriveUndrivenNets = 1
+BufferUnconnectedOutputs = 1
